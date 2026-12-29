@@ -1,0 +1,3 @@
+# MCP 래퍼(mcp_server.py)를 쓸 때만 설치
+-r requirements.txt
+mcp

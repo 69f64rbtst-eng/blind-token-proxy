@@ -1,0 +1,53 @@
+"""선택형 MCP 래퍼(stdio). 에이전트 API 만 부르며 관리자 API·ADMIN_TOKEN 은 다루지 않는다.
+
+    pip install -r requirements-mcp.txt
+    PROXY_URL=http://127.0.0.1:8000 AGENT_TOKEN=... python -m blind_token_proxy.mcp_server
+"""
+from __future__ import annotations
+
+import os
+import sys
+from typing import Any
+
+import httpx
+
+try:
+    try:
+        from mcp.server import MCPServer as FastMCP  # mcp 2.x
+    except ImportError:
+        from mcp.server.fastmcp import FastMCP  # mcp 1.x
+except ImportError:
+    sys.exit("mcp 패키지가 없습니다. pip install -r requirements-mcp.txt 를 먼저 실행하세요.")
+
+mcp = FastMCP("blind-token-proxy")
+
+
+def _request(method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    headers = {"Authorization": f"Bearer {os.environ.get('AGENT_TOKEN', '')}"}
+    base = os.environ.get("PROXY_URL", "http://127.0.0.1:8000")
+    with httpx.Client(base_url=base, trust_env=False, timeout=30) as client:
+        # 202 승인 대기와 오류도 이미 원문이 없는 응답이라 그대로 전달한다.
+        return client.request(method, path, json=payload, headers=headers).json()
+
+
+@mcp.tool()
+def list_token_hints() -> dict[str, Any]:
+    """쓸 수 있는 개인정보 토큰(alias)과 힌트를 보여 준다. 원문은 볼 수 없다."""
+    return _request("GET", "/agent/tokens")
+
+
+@mcp.tool()
+def proxy_call(
+    method: str, url: str, json_body: Any = None, query: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """외부 API 를 부른다. 주소·전화·계좌·카드·이름·이메일 자리에는 alias 를 넣으면 프록시가 실제 값으로 바꾼다.
+
+    status 가 pending_approval 이면 사람이 승인한 뒤 똑같은 요청을 다시 보낸다.
+    """
+    return _request(
+        "POST", "/agent/call", {"method": method, "url": url, "json": json_body, "query": query or {}}
+    )
+
+
+if __name__ == "__main__":
+    mcp.run()
