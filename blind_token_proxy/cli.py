@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet
 
-from . import __version__, backup, doctor, report
+from . import __version__, backup, doctor, native_host, report
 from .approvals import Approvals
 from .audit import Audit
 from .config import Settings, load_env
@@ -105,6 +105,22 @@ def pair_extension(args) -> int:
     print("# .env 에 붙이고 프록시를 다시 켠 뒤, 확장 팝업에 EXT_PAIRING_TOKEN 값을 넣으세요.")
     print(f"ALLOWED_EXT_ID={args.extension_id}\nEXT_PAIRING_TOKEN={secrets.token_urlsafe(32)}")
     return 0
+
+
+def native_install(args) -> int:
+    manifest = native_host.install(args.ext_id)
+    print(f"등록했습니다: {manifest}\n크롬 확장 팝업을 다시 열고 맨 위의 서버 스위치를 쓰세요.")
+    return 0
+
+
+def native_uninstall(args) -> int:
+    stopped = native_host.uninstall()
+    print("등록과 만든 파일을 지웠습니다." + (" 스위치로 켠 서버도 껐습니다." if stopped else ""))
+    return 0
+
+
+def native_run(args) -> int:
+    return native_host.run()
 
 
 def key_init(args) -> int:
@@ -247,6 +263,12 @@ def main(argv: list[str] | None = None) -> int:
     add("gen-env", gen_env, ".env 에 넣을 비밀값을 만든다").add_argument("--mode", choices=("dev", "prod"), default="prod")
     add("pair-extension", pair_extension, "크롬 확장과 짝짓는 값을 만든다").add_argument(
         "extension_id", help="확장 팝업에 보이는 확장 ID")
+    native = commands.add_parser("native-host", help="크롬 확장의 서버 ON/OFF 스위치").add_subparsers(
+        dest="native_command", required=True)
+    add("install", native_install, "크롬에 등록한다(관리자 권한 불필요)", native).add_argument(
+        "--ext-id", required=True, help="확장 팝업에 보이는 확장 ID")
+    add("uninstall", native_uninstall, "등록과 만든 파일을 지운다", native)
+    add("run", native_run, "크롬이 부르는 진입점(직접 쓰지 않는다)", native)
     add("pause", pause, "전체 아웃바운드를 즉시 막는다", parents=[common])
     add("resume", resume, "정지를 푼다(승인 비밀 필요)", parents=[common])
     add("revoke", revoke, "토큰 하나를 즉시 폐기한다", parents=[common]).add_argument("token", help="토큰 id 또는 alias")

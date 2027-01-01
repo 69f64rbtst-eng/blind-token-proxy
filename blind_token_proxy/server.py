@@ -34,6 +34,7 @@ from .redactor import FailClosedError
 from .schema import RESPONSE_FIELD_RE
 from .vault import Token, Vault, VaultError
 
+SERVICE = "blind-token-proxy"  # /healthz 가 알리는 이름. native host 가 다른 프로그램과 구별한다
 Amount = Annotated[StrictInt, Field(ge=0, le=10 ** 15)]
 
 
@@ -218,8 +219,8 @@ def create_app(
             return JSONResponse({"error": "PROXY_FAIL_CLOSED"}, 502)
 
     @app.get("/healthz")
-    def healthz() -> dict[str, bool]:
-        return {"ok": True}
+    def healthz() -> dict[str, Any]:
+        return {"ok": True, "service": SERVICE}
 
     ready_cache: dict[str, Any] = {"at": float("-inf")}
 

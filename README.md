@@ -25,6 +25,12 @@ btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000,
 | 에이전트를 다른 OS 계정이나 컨테이너에서 돌릴 수 있는 경우 | 에이전트가 같은 계정의 파일·터미널을 마음대로 쓰는 경우(키와 DB 를 직접 읽을 수 있다) |
 | 원리를 읽고 고쳐 쓸 사람 | PCI DSS 인증이나 외부 보안 감사를 받은 제품이 필요한 경우(둘 다 받지 않았다) |
 
+## v0.3.1 에서 더한 것
+
+- **서버 ON/OFF 스위치**: 크롬 확장 팝업에서 `btp serve` 를 켜고 끈다. `btp native-host install --ext-id <ID>` 로 한 번 등록한다([안내](extensions/chrome/README.md)).
+- 호스트가 받는 말은 `start`·`stop`·`status` 셋뿐이고, 스스로 켠 프로세스(PID 와 생성 시각이 모두 같음)만 끈다.
+- `/healthz` 가 서비스 이름을 함께 알린다. 팝업에서 답변이 겹쳐 보이던 것과 한글 Windows 에서 시험이 실패하던 것을 고쳤다.
+
 ## v0.3.0 에서 더한 것
 
 ```
@@ -88,9 +94,9 @@ btp report --from 2026-12-01 --to 2026-12-31 --format md --out report.md   # jso
 ## Docker (리눅스)
 
 ```bash
-docker build -t blind-token-proxy:0.3.0 .
+docker build -t blind-token-proxy:0.3.1 .
 docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.3.0
+  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.3.1
 ```
 
 컨테이너 안에서도 `127.0.0.1` 에만 열리므로 `-p` 로는 닿지 않는다. 키는 `KEY_PROVIDER=vault_http` 로 받는다. 환경변수는 `docker inspect` 에 보이므로, 비밀값은 파일로 붙이고 `ADMIN_TOKEN_FILE`·`AGENT_TOKEN_FILE`·`APPROVER_TOKEN_FILE`·`AUDIT_HMAC_SALT_FILE`·`VAULT_TOKEN_FILE` 을 쓰는 편이 낫다.
@@ -302,6 +308,7 @@ blind-token-proxy/
 │   ├── notifier.py      # 웹훅·Slack 알림
 │   ├── bot_approvals.py # Telegram·Slack 승인 봇
 │   ├── extension_api.py # 크롬 확장용 /ext 경로
+│   ├── native_host.py   # 확장의 서버 스위치(Native Messaging)
 │   ├── detector.py      # 글에서 개인정보 모양 찾기
 │   ├── limits.py        # 수신처별 건당·하루·한 달 한도
 │   ├── control.py       # 비상 정지
@@ -330,7 +337,7 @@ blind-token-proxy/
 │   ├── test_failclosed.py
 │   ├── test_zero_leak.py
 │   ├── test_toss.py · test_keys.py · test_ops.py
-│   ├── test_bot_approvals.py · test_extension.py
+│   ├── test_bot_approvals.py · test_extension.py · test_native_host.py
 │   └── live_mcp_check.py   # 실제 stdio MCP 프로세스 연동 시험
 ├── requirements.txt
 ├── requirements-mcp.txt

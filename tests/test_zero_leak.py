@@ -75,7 +75,8 @@ def test_prompt_injection_attempt_blocked(client, mock_server, attack):
 def test_demo_script_completes_with_zero_leak_pass():
     root = Path(__file__).resolve().parent.parent
     p = subprocess.run(
-        [sys.executable, "-m", "blind_token_proxy.demo"], cwd=root, capture_output=True, text=True, timeout=60
+        [sys.executable, "-m", "blind_token_proxy.demo"], cwd=root, capture_output=True, timeout=60,
+        encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"},  # 한글 Windows(cp949)에서도 같은 결과
     )
     assert p.returncode == 0, p.stdout + p.stderr
     assert p.stdout.strip().splitlines()[-1] == "ZERO_LEAK_SCAN: PASS"

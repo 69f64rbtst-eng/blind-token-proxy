@@ -240,7 +240,7 @@ def test_rrn_cannot_be_registered_for_sending(client):
 def test_manifest_is_minimal():
     m = json.loads((CHROME / "manifest.json").read_text(encoding="utf-8"))
     sites = ["https://chatgpt.com/*", "https://claude.ai/*"]
-    assert m["manifest_version"] == 3 and m["permissions"] == ["storage"]
+    assert m["manifest_version"] == 3 and m["permissions"] == ["storage", "nativeMessaging"]
     assert m["host_permissions"] == [*sites, "http://127.0.0.1/*"]
     assert [c["matches"] for c in m["content_scripts"]] == [sites]
     assert not {"externally_connectable", "web_accessible_resources", "optional_permissions",
@@ -261,6 +261,9 @@ def test_extension_sources_keep_secrets_in_background():
         assert not re.search(r"chrome\.storage|fetch\(|XMLHttpRequest|Authorization|127\.0\.0\.1:", source[name]), name
     assert 'accessLevel: "TRUSTED_CONTEXTS"' in source["background.js"]
     assert "domRestore: false" in source["background.js"] and 'mode: "closed"' in source["content.js"]
+    for name in ("content.js", "popup.js"):
+        assert not re.search(r"[nN]ativeMess|connectNative|com\.blindtokenproxy", source[name]), name
+    assert source["background.js"].count("sendNativeMessage(") == 1
     assert "onMessageExternal" not in "".join(source.values())
 
 

@@ -3,6 +3,7 @@
 
 const SITES = ["https://chatgpt.com", "https://claude.ai"];
 const ALIAS = /^tok_[a-z]+_[0-9a-f]{12}$/;
+const NATIVE_HOST = "com.blindtokenproxy.host";
 const POPUP = chrome.runtime.getURL("popup.html");
 
 // 기본값으로는 콘텐츠 스크립트도 storage.local 을 읽을 수 있다. 그 길을 먼저 막는다.
@@ -48,6 +49,23 @@ async function protect(text) {
 async function restore(aliases) {
   const wanted = (Array.isArray(aliases) ? aliases : []).filter((a) => ALIAS.test(a)).slice(0, 50);
   return wanted.length ? (await proxy("restore", { aliases: wanted })).values : {};
+}
+
+// 서버를 켜고 끄는 호스트에는 정해진 세 마디만 보내고, 돌아온 것도 아는 칸만 쓴다.
+async function server(cmd) {
+  if (!["start", "stop", "status"].includes(cmd)) throw new Failure("BAD_REQUEST");
+  let r;
+  try {
+    r = await chrome.runtime.sendNativeMessage(NATIVE_HOST, { cmd });
+  } catch (e) {
+    const why = String(e?.message);
+    throw new Failure(/not found/i.test(why) ? "NOT_INSTALLED" : /forbidden/i.test(why) ? "FORBIDDEN" : "HOST_FAILED");
+  }
+  return {
+    running: r?.running === true, managed: r?.managed === true,
+    port: Number.isInteger(r?.port) ? r.port : null,
+    error: typeof r?.error === "string" && /^[A-Z_]{1,40}$/.test(r.error) ? r.error : null,
+  };
 }
 
 function badge(tabId, code, editor) {
@@ -105,6 +123,9 @@ const FROM_POPUP = {
     await locked;
     await chrome.storage.local.set({ port, token });
     return { code: await status() };
+  },
+  async server({ cmd }) {
+    return server(cmd);
   },
   async unpair() {
     await chrome.storage.local.remove(["token", "domRestore"]);

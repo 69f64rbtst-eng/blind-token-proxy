@@ -2,6 +2,15 @@ body { width: 340px; margin: 0; padding: 14px; font: 14px/1.5 system-ui, sans-se
 h1 { font-size: 16px; margin: 0 0 8px; }
 h2 { font-size: 14px; margin: 0; }
 section, details { border-top: 1px solid #d9dee5; margin-top: 12px; padding-top: 12px; }
+#server { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+#server label { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 700; white-space: nowrap; }
+#serverState { font-size: 12px; color: #5b6570; }
+#power { appearance: none; position: relative; width: 40px; height: 22px; margin: 0; border-radius: 11px; background: #8a949e; cursor: pointer; }
+#power::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: left .15s; }
+#power:checked { background: #2e7d32; }
+#power:checked::after { left: 21px; }
+#power:disabled { opacity: .5; cursor: default; }
+#power:focus-visible { outline: 2px solid #0b5cd6; outline-offset: 2px; }
 #status { margin: 0; padding: 8px 10px; border-radius: 6px; background: #eef1f4; }
 #status.ok { background: #e3f3e5; }
 #status.bad { background: #fde7e7; }

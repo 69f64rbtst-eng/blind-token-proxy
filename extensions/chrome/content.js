@@ -280,7 +280,7 @@
   function passages() {
     unrestorePage();
     const blocks = new Set(tokenNodes().map((n) => n.parentElement.closest("p, li, pre, td, h1, h2, h3, h4, blockquote, div")));
-    return [...blocks].filter(Boolean).slice(-20).map((b) => b.textContent.slice(0, 2000));
+    return [...new Set([...blocks].filter(Boolean).map((b) => b.textContent.trim().slice(0, 2000)).filter(Boolean))].slice(-20);
   }
 
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
