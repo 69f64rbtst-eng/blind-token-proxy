@@ -12,7 +12,8 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 
 from . import __version__, backup, doctor, native_host, report
-from .approvals import Approvals
+from .approval_ui import unknown_warning
+from .approvals import Approvals, Payments, resolve_payment
 from .audit import Audit
 from .config import Settings, load_env
 from .control import KillSwitch
@@ -45,6 +46,7 @@ class Local:
         self.audit = Audit(db, s.audit_hmac_salt)
         self.switch = KillSwitch(db)
         self.approvals = Approvals(db, s.approval_ttl_seconds, s.max_pending_approvals)
+        self.payments = Payments(db)
         self.vault = Vault(
             db, Keyring(s.master_keys, s.active_kid), s.audit_hmac_salt, s.max_denied_attempts, claim=False)
 
@@ -221,6 +223,37 @@ def approvals(args) -> int:
     return 0
 
 
+def status(args) -> int:
+    local = Local(args)
+    s, unresolved = local.settings, local.payments.unresolved()
+    found = native_host.probe("::1" if s.proxy_host == "::1" else "127.0.0.1", s.proxy_port)
+    words = {"ours": "켜짐", "stopping": "종료하는 중", "other": "다른 프로그램이 포트를 쓰는 중", "free": "꺼짐"}
+    print(f"서버: {words[found]} ({s.proxy_host}:{s.proxy_port})")
+    print(f"비상 정지: {'켜져 있음' if local.switch.paused else '아님'}")
+    print(f"기다리는 승인: {len(local.approvals.listing('pending'))}건")
+    if not unresolved:
+        print("결과를 모르는 결제: 없음")
+        return 0
+    print(f"\n경고: {unknown_warning(len(unresolved))}")
+    for p in unresolved:
+        amount = "금액 없음" if p["amount"] is None else f"{p['amount']:,} {p['currency'] or ''}".strip()
+        state = "결과 미확인" if p["status"] == "UNKNOWN" else "보내는 중이거나 중간에 끊김"
+        print(f"{p['id']}  {state}  {amount}  {p['method']} {p['host']}  {p['updated_at'][:19]}Z"
+              f"  멱등성 키 {p['idempotency_key']}")
+    print("결제사에서 확인한 뒤 btp resolve <번호> --paid(결제됨) 또는 --not-paid(결제 안 됨, 같은 요청 다시 허용)")
+    return 0
+
+
+def resolve(args) -> int:
+    local = Local(args)
+    local.require_approver()
+    if not resolve_payment(local.payments, local.audit, args.payment_id, args.paid, "VIA_CLI"):
+        raise ConfigError("결과 미확인 결제가 아니거나 없는 번호입니다. 서버가 중간에 꺼졌다면 한 번 켠 뒤 다시 하세요.")
+    print("결제된 것으로 적었습니다. 같은 요청은 계속 막힙니다." if args.paid
+          else "같은 요청을 다시 보낼 수 있게 풀었습니다. 승인이 필요한 요청은 새로 승인해야 합니다.")
+    return 0
+
+
 def decide(args) -> int:
     local = Local(args)
     local.require_approver()
@@ -273,6 +306,12 @@ def main(argv: list[str] | None = None) -> int:
     add("resume", resume, "정지를 푼다(승인 비밀 필요)", parents=[common])
     add("revoke", revoke, "토큰 하나를 즉시 폐기한다", parents=[common]).add_argument("token", help="토큰 id 또는 alias")
     add("approvals", approvals, "기다리는 승인을 보여 준다", parents=[common])
+    add("status", status, "서버·승인·결과 미확인 결제를 보여 준다", parents=[common])
+    p = add("resolve", resolve, "결제사에서 확인한 결과를 적는다(승인 비밀 필요)", parents=[common])
+    p.add_argument("payment_id", help="btp status 에 보이는 pay_ 번호")
+    outcome = p.add_mutually_exclusive_group(required=True)
+    outcome.add_argument("--paid", action="store_true", help="결제됐다. 같은 요청은 계속 막는다")
+    outcome.add_argument("--not-paid", action="store_true", help="결제되지 않았다. 같은 요청을 다시 허용한다")
     for name, text in (("approve", "승인한다(승인 비밀 필요)"), ("deny", "거절한다(승인 비밀 필요)")):
         add(name, decide, text, parents=[common]).add_argument("approval_id")
     report.add_arguments(add("report", report.main, "감사 요약을 낸다"))

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -13,7 +14,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
@@ -22,7 +23,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
 from . import netguard, policy, redactor as redaction, schema, toss
-from .approvals import Approvals, Binding, TooManyPending, fingerprint
+from .approvals import AlreadySent, Approvals, Binding, Payment, Payments, TooManyPending, fingerprint
 from .audit import Audit
 from .config import Settings
 from .control import KillSwitch, Paused
@@ -112,8 +113,8 @@ class _Context:
 class ProxyEngine:
     def __init__(
         self, settings: Settings, vault: Vault, approvals: Approvals, audit: Audit,
-        ledger: SpendLedger, switch: KillSwitch, notifier: Notifier | None = None,
-        transport: httpx.BaseTransport | None = None,
+        ledger: SpendLedger, switch: KillSwitch, payments: Payments,
+        notifier: Notifier | None = None, transport: httpx.BaseTransport | None = None,
     ):
         self._settings = settings
         self._ledger = ledger
@@ -124,7 +125,8 @@ class ProxyEngine:
         self._approvals = approvals
         self._audit = audit
         self._transport = transport
-        self.lifecycle = Lifecycle()
+        self.payments = payments
+        self.lifecycle = Lifecycle(payment_drain=settings.payment_drain_seconds)
         self._lock = threading.Lock()
         self._waiting: OrderedDict[str, tuple[float, Any]] = OrderedDict()  # 승인을 기다리는 요청(토큰 상태)
         self._results: OrderedDict[str, tuple[float, Any]] = OrderedDict()  # 승인 화면에서 실행한 결과(마스킹됨)
@@ -145,8 +147,8 @@ class ProxyEngine:
             return self._blocked(ctx, 503, "PROXY_PAUSED", "PROXY_PAUSED")
         except PolicyDenied as e:
             return self._blocked(ctx, 403, "POLICY_DENIED", e.reason_code, count=True)
-        except (Replayed, _ReplayBlocked):
-            return self._blocked(ctx, 409, "REPLAY_BLOCKED", "REPLAY_BLOCKED")
+        except (Replayed, AlreadySent, _ReplayBlocked) as e:
+            return self._blocked(ctx, 409, "REPLAY_BLOCKED", str(e) or "REPLAY_BLOCKED")
         except FailClosedError as e:
             if e.code == "EGRESS_CANARY":
                 return self._blocked(ctx, 403, "POLICY_DENIED", e.code)
@@ -226,12 +228,14 @@ class ProxyEngine:
         )
         ctx.fields["request_hash"] = fp
         # 승인보다 먼저 본다. 이미 실행한 요청에 승인을 새로 받아 되풀이하지 못하게 한다.
+        if (sent := self.payments.status(fp)) not in (None, "RELEASED"):
+            raise _ReplayBlocked("PAYMENT_RESULT_UNKNOWN" if sent in ("PENDING", "UNKNOWN") else "REPLAY_BLOCKED")
         if self._vault.was_executed(fp):
             raise _ReplayBlocked
         self._ledger.preview(charges)
         # 아래 단계는 지문 등록·횟수 차감과 한 트랜잭션이다. 하나라도 어긋나면 아무것도 쓰이지 않는다.
         steps = [self._switch.check, lambda db: self._ledger.apply(db, charges)]
-        approval_id = None
+        approval_id, digest = None, fp
         if mandate.needs_approval:
             binding = Binding(
                 method, f"{target.scheme}://{target.host}:{target.port}{target.path}",
@@ -251,26 +255,63 @@ class ProxyEngine:
             if approval is None or approval["status"] == "pending":
                 return self._pending(ctx, approval, binding, tokens, found, target, raw)
             approval_id = ctx.fields["approval_id"] = approval["id"]
+            digest = approval["request_digest"]
 
             def consume(db: sqlite3.Connection) -> None:
                 if not self._approvals.consume(db, approval_id, binding):
                     raise _ReplayBlocked
 
             steps.append(consume)
-        try:
-            key = self._vault.begin_execution(fp, tokens, approval_id, steps)
-        except Unusable:
-            raise PolicyDenied("TOKEN_INACTIVE") from None
-        ctx.fields["substitutions"] = len(found)
+        # GET 이 아니면 모두 되돌리기 어려운 요청으로 보고 원장에 남긴다.
+        payment = None
+        if method != "GET":
+            payment = Payment(
+                fp, self.payments.key_for(fp, approval_id, digest), approval_id, digest, method, ctx.fields["host"],
+                ctx.fields["amount"], ctx.fields["currency"],
+            )
+        with self.lifecycle.payment() if payment else contextlib.nullcontext():
+            try:
+                key = self._vault.begin_execution(
+                    fp, tokens, approval_id, steps, payment.idempotency_key if payment else None)
+            except Unusable:
+                raise PolicyDenied("TOKEN_INACTIVE") from None
+            ctx.fields["substitutions"] = len(found)
 
-        # 여기서야 푼다. 이 요청에 나온 토큰만 풀고, 가리는 데 쓸 redactor 말고는 바로 버린다.
-        secrets = self._vault.reveal([t.alias for t in tokens])
-        red = redaction.build_redactor(secrets)
-        response = self._send(
-            target, method, call.body, query, token_headers, headers, key, secrets, pattern, known
-        )
-        del secrets
-        return self._receive(response, target, red, tokens, ctx)
+            # 여기서야 푼다. 이 요청에 나온 토큰만 풀고, 가리는 데 쓸 redactor 말고는 바로 버린다.
+            secrets = self._vault.reveal([t.alias for t in tokens])
+            red = redaction.build_redactor(secrets)
+            response = self._send(
+                target, method, call.body, query, token_headers, headers, key, secrets, pattern, known, payment
+            )
+            del secrets
+            return self._receive(response, target, red, tokens, ctx)
+
+    @contextlib.contextmanager
+    def _recorded(self, payment: Payment | None) -> Iterator[list[int]]:
+        """보내기 직전에 PENDING 을 디스크에 남기고, 끝나면 결과를 적는다.
+
+        답을 끝까지 받은 쪽이 상태 코드를 넣어 준다. 넣지 못하고 끝났으면 무슨 까닭이든 UNKNOWN 이다.
+        """
+        answered: list[int] = []
+        if payment is None:
+            yield answered
+            return
+        self.payments.begin(payment)
+        try:
+            yield answered
+        except BaseException:
+            with contextlib.suppress(Exception):  # 적지 못해도 PENDING 으로 남아 미확인으로 센다
+                self._settle(payment, None)
+            raise
+        self._settle(payment, answered[0] if answered else None)
+
+    def _settle(self, payment: Payment, status_code: int | None) -> None:
+        if not self.payments.finish(payment, status_code):
+            self._audit.log(
+                "payment_unknown", method=payment.method, host=payment.host, status_code=status_code,
+                request_hash=payment.fingerprint, amount=payment.amount, currency=payment.currency,
+                approval_id=payment.approval_id,
+            )
 
     def _pending(self, ctx, approval, binding, tokens, found, target, raw) -> tuple[int, dict[str, Any]]:
         if approval is None:
@@ -362,7 +403,7 @@ class ProxyEngine:
 
     def _send(
         self, target, method, body, query, token_headers, headers, key, secrets: list[Secret],
-        pattern: re.Pattern[str], known: dict[str, Token],
+        pattern: re.Pattern[str], known: dict[str, Token], payment: Payment | None,
     ) -> httpx.Response:
         values = {x.alias: x.raw for x in secrets}
 
@@ -403,12 +444,15 @@ class ProxyEngine:
                 client, target, method, path, {k: v.encode() for k, v in out_headers.items()},
                 real_body.encode() if real_body is not None else None,
             )
-            response = client.send(request, stream=True)
-            try:
-                return self._read(response)
-            finally:
-                response.close()
-        except FailClosedError:
+            with self._recorded(payment) as answered:  # 여기서 한 번만 보낸다. 실패해도 다시 보내지 않는다
+                response = client.send(request, stream=True)
+                try:
+                    full = self._read(response)
+                finally:
+                    response.close()
+                answered.append(full.status_code)
+            return full
+        except (FailClosedError, AlreadySent):
             raise
         except Exception:  # httpx 예외에는 치환된 URL 이 들어 있다
             raise FailClosedError("UPSTREAM_ERROR") from None

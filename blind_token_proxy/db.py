@@ -36,12 +36,18 @@ class Database:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
     @contextmanager
-    def tx(self) -> Iterator[sqlite3.Connection]:
-        """쓰기 잠금을 먼저 잡는 트랜잭션. 예외가 나면 전부 되돌린다."""
+    def tx(self, durable: bool = False) -> Iterator[sqlite3.Connection]:
+        """쓰기 잠금을 먼저 잡는 트랜잭션. 예외가 나면 전부 되돌린다.
+
+        durable: 커밋이 디스크에 닿은 뒤에야 돌아온다. 직후에 전원이 나가도 기록이 남는다.
+        """
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA secure_delete = ON")  # 지운 암호문이 파일에 남지 않게
+            if durable:
+                db.execute("PRAGMA synchronous = EXTRA")  # 파일과 폴더까지 fsync
+                db.execute("PRAGMA fullfsync = ON")  # macOS 의 fsync 는 디스크까지 보장하지 않는다
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db

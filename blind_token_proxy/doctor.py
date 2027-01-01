@@ -11,6 +11,7 @@ import stat
 from collections.abc import Iterator
 from pathlib import Path
 
+from .approval_ui import unknown_warning
 from .audit import verify_chain
 from .config import LOOPBACK, Settings, _read_env_file, load_env
 from .keys import PROVIDERS, ConfigError, get_provider
@@ -73,6 +74,7 @@ def run(env_file: str | Path = ".env") -> Iterator[Check]:
         "WARN", "응답 필드", "loose: 모르는 응답 필드도 에이전트에게 보입니다")
 
     yield from _extensions(settings)
+    yield from _shutdown_token()
     yield from _database(settings, material)
 
 
@@ -89,6 +91,22 @@ def _extensions(s: Settings) -> Iterator[Check]:
                 ". 반드시 HTTPS 리버스 프록시 뒤에 두세요" if mode == "webhook" else "")
 
 
+def _shutdown_token() -> Iterator[Check]:
+    from . import native_host
+
+    try:
+        paths = native_host._paths()
+        if not paths["token"].exists():
+            return
+        if paths["acl_warning"].exists() or _private(paths["token"]) is False:
+            yield ("WARN", "종료 토큰 권한", "shutdown.token 을 내 계정 전용으로 바꾸지 못했습니다. 이 PC 의 다른 계정이"
+                   " 읽으면 서버를 끌 수 있습니다(복호화·승인은 못 합니다). 파일 속성의 보안 탭을 확인하세요")
+        else:
+            yield "OK", "종료 토큰 권한", "내 계정 전용"
+    except (ConfigError, OSError):
+        yield "WARN", "종료 토큰 권한", "확인하지 못했습니다"
+
+
 def _database(settings: Settings, material) -> Iterator[Check]:
     path = Path(settings.db_path)
     if not path.exists():
@@ -103,12 +121,17 @@ def _database(settings: Settings, material) -> Iterator[Check]:
         try:
             tokens = db.execute("SELECT kid, policy_json FROM tokens WHERE ciphertext IS NOT NULL").fetchall()
             chain = verify_chain(db.execute("SELECT * FROM audit ORDER BY id"))
+            ledger = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payments'").fetchone()
+            unknown = db.execute(
+                "SELECT count(*) FROM payments WHERE status IN ('PENDING', 'UNKNOWN')").fetchone()[0] if ledger else 0
             paused = db.execute("SELECT 1 FROM control WHERE name = 'paused' AND value != '0'").fetchone()
         finally:
             db.close()
     except (sqlite3.Error, IndexError):
         yield "FAIL", "DB", "읽지 못했거나 v0.2 로 한 번도 켜지 않은 DB 입니다"
         return
+    yield ("OK", "결제 원장", "결과를 모르는 결제 없음") if not unknown else (
+        "WARN", "결제 원장", f"{unknown_warning(unknown)}. btp status 로 확인하세요")
     yield ("OK", "감사 로그", f"해시 체인 {chain['checked']}건 확인") if chain["ok"] else (
         "FAIL", "감사 로그", f"{chain['broken_at_id']}번 기록에서 해시 체인이 끊겼습니다")
     if material is not None:

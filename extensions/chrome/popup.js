@@ -74,7 +74,7 @@ function showServer(result) {
 $("power").addEventListener("change", async (event) => {
   const cmd = event.target.checked ? "start" : "stop";
   event.target.disabled = true;
-  $("serverState").textContent = cmd === "start" ? "켜는 중…" : "끄는 중…";
+  $("serverState").textContent = cmd === "start" ? "켜는 중…" : "끄는 중… (보내던 결제가 있으면 기다립니다)";
   showServer(await ask({ kind: "server", cmd }));
   await load();
 });

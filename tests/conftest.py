@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import re
 import secrets
 import sqlite3
@@ -19,6 +20,8 @@ from blind_token_proxy.config import Settings
 from blind_token_proxy.demo import listen, serve
 from blind_token_proxy.mock_shop import create_mock_app
 from blind_token_proxy.server import create_app
+
+platform.uname()  # 값을 기억해 둔다. Windows 에서는 레지스트리를 읽는데, 일부 시험이 winreg 를 가짜로 바꾼다
 
 ADDRESS = "경상북도 구미시 구미대로 123, 101동 1203호"
 ALTERNATE = "경상북도 구미시 원평동 45-6"

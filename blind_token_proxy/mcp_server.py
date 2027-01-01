@@ -45,6 +45,7 @@ def proxy_call(
 
     status 가 pending_approval 이면 사람이 승인할 때까지 기다린다. 그 뒤 approval_status 를 부르고,
     result 가 비어 있고 status 가 approved 이면 똑같은 요청을 다시 보낸다.
+    PROXY_FAIL_CLOSED 나 연결 끊김은 실패가 아니라 결과를 모른다는 뜻이다. 다시 보내지 말고 사용자에게 확인을 부탁한다.
     """
     return _request(
         "POST", "/agent/call", {"method": method, "url": url, "json": json_body, "query": query or {}}

@@ -16,6 +16,7 @@
     ORIGIN_NOT_ALLOWED: "프록시의 ALLOWED_EXT_ID 가 이 확장의 ID 와 다릅니다.",
     PROXY_PAUSED: "프록시가 비상 정지 상태입니다.",
     UNSUPPORTED_VALUE: "토큰으로 바꿀 수 없는 모양의 개인정보가 있습니다. 그 부분을 지우고 보내세요.",
+    EXCEPTION_NOT_ALLOWED: "그대로 보낼 수 없는 번호입니다.",
     TOO_MANY_ITEMS: "한 번에 바꿀 수 있는 개수를 넘었습니다. 나눠서 보내세요.",
     TOO_LARGE: "글이 너무 깁니다. 나눠서 보내세요.",
     TOO_MANY_BROWSER_TOKENS: "보관 중인 토큰이 너무 많습니다. 오래된 토큰을 폐기하세요.",
@@ -25,6 +26,7 @@
   let busy = false;
   let verified = { text: null, until: 0 }; // 방금 확인을 마친 글. 글자가 하나라도 달라지면 쓸 수 없다
   let domRestore = false;
+  let held = null; // 애매한 번호가 있어 사람의 선택을 기다리는 글
 
   async function ask(message) {
     try {
@@ -136,10 +138,14 @@
     try {
       unrestorePage();
       const before = read(editor).text;
+      const maskAll = held === before; // 물어본 글을 그대로 다시 보내면 가리고 보낸다
+      closeQuestion();
+      await sameConversation();
       say("확인하는 중…");
       const result = await ask({ kind: "protect", text: before });
       if (!result.ok) return say(`보내지 않았습니다. ${WHY[result.code] ?? "개인정보를 확인하지 못했습니다."}`, true);
       if (read(editor).text !== before) return say("확인하는 사이 글이 바뀌어 보내지 않았습니다. 다시 보내세요.", true);
+      if (result.gray.length && !maskAll) return askAboutGray(editor, before, result.gray);
       if (result.replacements.length) await replaceAll(editor, result.replacements);
       const after = read(editor).text;
       if (after.trim() !== result.text.trim() || stillRestored(after)) {
@@ -151,6 +157,7 @@
       if (read(editor).text !== after) return say("확인하는 사이 글이 바뀌어 보내지 않았습니다. 다시 보내세요.", true);
       verified = { text: after, until: Date.now() + 1500 };
       button.click();
+      lastSent = Date.now();
       say(result.replacements.length ? `개인정보 ${result.replacements.length}곳을 토큰으로 바꿔 보냈습니다.` : "찾은 개인정보가 없어 그대로 보냈습니다.");
     } finally {
       busy = false;
@@ -188,6 +195,58 @@
     if (event.target instanceof Element) guard(event, [...event.target.querySelectorAll(EDITABLE)].find(visible));
   }, true);
 
+  // ---- 애매한 번호: 이 값이 든 글에서만 한 번 묻는다 ----
+
+  let question = null;
+
+  function closeQuestion() {
+    held = null;
+    question?.replaceChildren();
+    if (question) question.style.display = "none";
+  }
+
+  // 값은 이미 입력창에 있는 것이고, 닫힌 shadow DOM 이라 페이지가 이 상자를 읽거나 누를 수 없다.
+  function askAboutGray(editor, text, values) {
+    if (!question) return say("보내지 않았습니다. 페이지를 새로고침하세요.", true);
+    held = text;
+    const again = () => { if (editor.isConnected) protectAndSend(editor); else closeQuestion(); };
+    const line = document.createElement("div");
+    line.textContent = "사업자번호·주문번호일 수도, 계좌번호일 수도 있는 번호가 있습니다. 아직 보내지 않았습니다.";
+    const choice = (label, main, action) => {
+      const button = document.createElement("button");
+      button.textContent = label;
+      button.style.cssText = `display:block;width:100%;margin-top:6px;padding:8px 10px;border-radius:6px;font:inherit;cursor:pointer;border:1px solid #0b5cd6;background:${main ? "#0b5cd6" : "#fff"};color:${main ? "#fff" : "#0b5cd6"}`;
+      button.addEventListener("click", (event) => { if (event.isTrusted && !busy) action(); });
+      return button;
+    };
+    question.replaceChildren(line, choice("가리고 보내기", true, again), ...values.map((value) =>
+      choice(`이번 대화에서 ${value} 만 그대로 보내기`, false, async () => {
+        const result = await ask({ kind: "allowGray", value });
+        if (!result.ok) return say("예외로 둘 수 없습니다. 가리고 보내거나 지우세요.", true);
+        held = null;
+        again();
+      })));
+    question.style.display = "block";
+    notice.style.display = "none";
+  }
+
+  // 같은 탭에서 다른 대화로 옮기면 예외를 지운다. 새 대화의 첫 글을 보내 주소가 생긴 것은 같은 대화다.
+  let conversation = location.pathname;
+  let lastSent = 0;
+
+  async function sameConversation() {
+    if (location.pathname === conversation) return;
+    const justStarted = !/[0-9a-f]{8}-/.test(conversation) && Date.now() - lastSent < 60000;
+    conversation = location.pathname;
+    lastSent = 0;
+    if (justStarted) return;
+    closeQuestion();
+    await ask({ kind: "forgetGray" });
+  }
+
+  ask({ kind: "forgetGray" }); // 새로 연 문서는 예외 없이 시작한다
+  addEventListener("pageshow", (event) => { if (event.persisted) ask({ kind: "forgetGray" }); });
+
   // ---- 안내줄과 [PII 보호 전송] 단추. 원문은 넣지 않는다 ----
 
   let notice = null;
@@ -208,6 +267,9 @@
     notice = document.createElement("div");
     notice.style.display = "none";
     notice.setAttribute("role", "status");
+    question = document.createElement("div");
+    question.style.cssText = "display:none;max-width:340px;margin:0 0 6px auto;padding:10px 12px;border:1px solid #b26a00;border-radius:8px;background:#fff;color:#1b1f24";
+    question.setAttribute("role", "alertdialog");
     const button = document.createElement("button");
     button.textContent = "PII 보호 전송";
     button.style.cssText = "display:block;margin-left:auto;padding:8px 12px;border:0;border-radius:8px;background:#0b5cd6;color:#fff;font:inherit;cursor:pointer";
@@ -216,7 +278,7 @@
       if (editor && read(editor).text.trim()) protectAndSend(editor);
       else say(editor ? "보낼 글이 없습니다." : "입력창을 찾지 못했습니다.", !editor);
     });
-    root.append(notice, button);
+    root.append(notice, question, button);
     document.documentElement.append(host);
   }
 
@@ -291,6 +353,7 @@
   // ---- 상태 ----
 
   async function report() {
+    await sameConversation();
     const result = await ask({ kind: "status", editor: Boolean(mainEditor()) });
     domRestore = result.ok && result.domRestore === true;
     if (!domRestore && restored.size) {
@@ -313,6 +376,7 @@
       if (timer) return;
       timer = setTimeout(() => {
         timer = 0;
+        sameConversation();
         if (Boolean(mainEditor()) !== editorSeen) {
           editorSeen = !editorSeen;
           report();

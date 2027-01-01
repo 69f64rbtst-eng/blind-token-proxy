@@ -158,10 +158,11 @@ def validate_target(
 def create_client(
     timeout_seconds: float, connect_seconds: float, transport: httpx.BaseTransport | None = None
 ) -> httpx.Client:
-    """리다이렉트를 따라가지 않고, 환경변수 프록시·netrc 도 쓰지 않는다."""
+    """리다이렉트를 따라가지 않고, 환경변수 프록시·netrc 도 쓰지 않는다. 연결이 안 돼도 다시 시도하지 않는다."""
     return httpx.Client(
         trust_env=False, follow_redirects=False,
-        timeout=httpx.Timeout(timeout_seconds, connect=connect_seconds), transport=transport,
+        timeout=httpx.Timeout(timeout_seconds, connect=connect_seconds),
+        transport=transport or httpx.HTTPTransport(retries=0, trust_env=False),
     )
 
 

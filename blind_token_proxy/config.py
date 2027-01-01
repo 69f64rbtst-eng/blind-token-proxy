@@ -76,6 +76,7 @@ class Settings:
     slack_signing_secret: str | None = field(default=None, repr=False)
     btp_bot_stepup_threshold: int = 100_000  # 원. 넘으면 메신저에서 승인할 수 없다
     idle_timeout_minutes: int = 0  # 이만큼 쓰지 않으면 스스로 종료한다. 0 이면 끄지 않는다
+    payment_drain_seconds: int = 30  # 종료할 때 결제·변경 요청을 기다리는 시간
     bot_webhook_port: int = 0  # webhook 모드에서만. 언제나 127.0.0.1 에 연다
 
     def __post_init__(self) -> None:
@@ -118,6 +119,8 @@ class Settings:
             raise ConfigError("PROXY_HOST 가 루프백이 아닙니다. 정말 필요하면 ALLOW_NONLOCAL_BIND=1 을 함께 쓰세요.")
         if type(self.idle_timeout_minutes) is not int or not 0 <= self.idle_timeout_minutes <= 100_000:
             raise ConfigError("IDLE_TIMEOUT_MINUTES 는 0 이상의 정수여야 합니다.")
+        if type(self.payment_drain_seconds) is not int or not 5 <= self.payment_drain_seconds <= 600:
+            raise ConfigError("PAYMENT_DRAIN_SECONDS 는 5 에서 600 사이의 정수여야 합니다.")
         self._check_extension()
         self._check_bots()
         if self.btp_env == "prod":
@@ -243,7 +246,8 @@ class Settings:
             ("ALLOWED_EXT_ID", str), ("EXT_TOKEN_TTL_SECONDS", int), ("BOT_WEBHOOK_PORT", int),
             ("TELEGRAM_CHAT_ID", str), ("TELEGRAM_ALLOWED_USER_IDS", names), ("TELEGRAM_MODE", str),
             ("SLACK_CHANNEL_ID", str), ("SLACK_ALLOWED_APPROVER_IDS", names), ("SLACK_MODE", str),
-            ("BTP_BOT_STEPUP_THRESHOLD", int), ("IDLE_TIMEOUT_MINUTES", _minutes),
+            ("BTP_BOT_STEPUP_THRESHOLD", int), ("IDLE_TIMEOUT_MINUTES", _whole),
+            ("PAYMENT_DRAIN_SECONDS", _whole),
         ):
             if env.get(name):
                 try:
@@ -260,7 +264,7 @@ class Settings:
         )
 
 
-def _minutes(value: str) -> int:
+def _whole(value: str) -> int:
     if not re.fullmatch(r"[0-9]{1,6}", value):  # int() 는 "+5"·"1_0"·" 5 " 도 받는다
         raise ValueError
     return int(value)

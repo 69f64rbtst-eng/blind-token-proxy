@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hmac
 import re
+import secrets
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +30,8 @@ MAX_ITEMS = 50
 class TokenizeIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: StrictStr = Field(max_length=detector.MAX_TEXT)
+    allow: list[StrictStr] = Field(default=[], max_length=MAX_ITEMS)  # 사람이 이번 대화에서 그대로 보내기로 한 값
+    session: StrictStr | None = Field(default=None, max_length=64)  # 그때의 서버. 서버를 껐다 켰으면 allow 는 무효다
 
 
 class RestoreIn(BaseModel):
@@ -48,6 +51,7 @@ def create_extension_app(
     origin = f"chrome-extension://{settings.allowed_ext_id}"
     expected = f"Bearer {settings.ext_pairing_token}".encode()
     hosts = {f"{h}:{settings.proxy_port}" for h in ("127.0.0.1", "localhost")}
+    session = secrets.token_hex(16)  # 켤 때마다 바뀐다. 비밀이 아니다
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     shared = {"Access-Control-Allow-Origin": origin, "Vary": "Origin", "Cache-Control": "no-store"}
 
@@ -93,10 +97,14 @@ def create_extension_app(
             raise Refused(503, "PROXY_PAUSED")
         purge()
 
-    def tokenize(text: str) -> dict[str, Any]:
+    def tokenize(text: str, allow: list[str]) -> dict[str, Any]:
         ready()
+        # 주민번호·카드·전화 모양은 누가 무엇을 보내도 예외가 될 수 없다.
+        if not all(detector.gray_shape(v) for v in allow):
+            raise Refused(422, "EXCEPTION_NOT_ALLOWED")
         try:
-            found, harmless = detector.scan(text)
+            result = detector.scan(text, allow)
+            found = result.found
             if len(found) > MAX_ITEMS:
                 raise Refused(422, "TOO_MANY_ITEMS")
             aliases: dict[tuple[str, str], str] = {}
@@ -106,35 +114,38 @@ def create_extension_app(
                     aliases[f.type, f.value] = token.alias
                     if created:
                         audit.log("token_issued", [token.alias])
-            out, last, replacements = [], 0, []
+            out, last, replacements, gray = [], 0, [], []
             for f, (start, end) in zip(found, detector.utf16_offsets(text, found), strict=True):
                 alias = aliases[f.type, f.value]
                 out += [text[last:f.start], alias]
                 last = f.end
                 replacements.append({"start": start, "end": end, "alias": alias, "type": f.type})
+                if f in result.gray:
+                    gray.append({"start": start, "end": end, "alias": alias})
             masked = "".join([*out, text[last:]])
-            # 바꾼 뒤에도 남아 있으면 보내지 않게 한다. 토큰이 끼어 문맥과의 거리가 달라진 예외 번호는 앞의 판단을 따른다.
-            if any(f.value not in harmless for f in detector.detect(masked)):
+            # 바꾼 뒤에도 남아 있으면 보내지 않게 한다. 사람이 풀어 준 값은 앞의 판단을 따른다.
+            if any(f.value not in result.passed for f in detector.detect(masked)):
                 raise Refused(422, "STILL_SENSITIVE")
         except detector.Unsupported:
             raise Refused(422, "UNSUPPORTED_VALUE") from None
-        return {"text": masked, "replacements": replacements}
+        return {"text": masked, "replacements": replacements, "gray_zone": gray, "session": session}
 
     def restore(aliases: list[str]) -> dict[str, Any]:
         ready()
-        secrets = vault.reveal_browser(a for a in aliases if re.fullmatch(r"tok_[a-z]+_[0-9a-f]{12}", a))
-        if secrets:
-            audit.log("browser_restored", [s.alias for s in secrets])
-        return {"values": {s.alias: s.raw for s in secrets}}
+        revealed = vault.reveal_browser(a for a in aliases if re.fullmatch(r"tok_[a-z]+_[0-9a-f]{12}", a))
+        if revealed:
+            audit.log("browser_restored", [s.alias for s in revealed])
+        return {"values": {s.alias: s.raw for s in revealed}}
 
     @app.post("/status")
-    async def status() -> dict[str, bool]:
+    async def status() -> dict[str, Any]:
         await run_in_threadpool(ready)
-        return {"ok": True}
+        return {"ok": True, "session": session}
 
     @app.post("/tokenize")
     async def tokenize_text(request: Request) -> dict[str, Any]:
-        return await run_in_threadpool(tokenize, (await read(request, TokenizeIn)).text)
+        body = await read(request, TokenizeIn)
+        return await run_in_threadpool(tokenize, body.text, body.allow if body.session == session else [])
 
     @app.post("/restore")
     async def restore_text(request: Request) -> dict[str, Any]:

@@ -125,7 +125,7 @@ def test_new_requests_get_503_while_shutting_down(client, mock_server):
     for r in (api.http.get("/readyz"), api.call(body), api.http.get("/admin/status"), api.http.get("/nope")):
         assert (r.status_code, r.json()) == (503, {"error": "PROXY_SHUTTING_DOWN"})
     assert mock_server.received == []
-    assert api.http.get("/healthz").json() == {"ok": True, "service": "blind-token-proxy", "shutting_down": True}
+    assert api.http.get("/healthz").json() == {"ok": True, "service": "blind-token-proxy", "unknown_payments": 0, "shutting_down": True}
 
 
 def test_approval_page_is_closed_too(client, mock_server):
@@ -188,6 +188,57 @@ def test_drain_gives_up_after_limit(monkeypatch):
     with life.work():
         life.begin()
         assert wait() == [1]
+
+
+def run_work(life, payment, until):
+    started = threading.Event()
+
+    def job():
+        with life.work():
+            if payment:
+                with life.payment():
+                    started.set()
+                    until.wait(10)
+            else:
+                started.set()
+                until.wait(10)
+
+    threading.Thread(target=job, daemon=True).start()
+    assert started.wait(5)
+
+
+@pytest.mark.parametrize("payment, waited", [(False, 0.3), (True, 3.0)])
+def test_payment_is_waited_for_longer_than_ordinary_work(monkeypatch, payment, waited):
+    monkeypatch.setattr(lifecycle, "DRAIN_SECONDS", 0.3)
+    life, never = Lifecycle(payment_drain=3.0), threading.Event()
+    wait = drained(life, 8)
+    run_work(life, payment, never)
+    began = time.monotonic()
+    life.begin()
+    assert wait() == [1]
+    took = time.monotonic() - began
+    never.set()
+    assert waited <= took < waited + 1.3  # 결제는 답을 보낼 1초를 더 준다
+
+
+def test_ordinary_work_does_not_get_the_payment_time(monkeypatch):
+    """결제와 일반 요청이 함께 있으면 결제가 끝나는 대로 끝낸다. 일반 요청까지 30초를 기다리지 않는다."""
+    monkeypatch.setattr(lifecycle, "DRAIN_SECONDS", 0.3)
+    life, never, paid = Lifecycle(payment_drain=30), threading.Event(), threading.Event()
+    wait = drained(life, 8)
+    run_work(life, False, never)
+    run_work(life, True, paid)
+    began = time.monotonic()
+    life.begin()
+    threading.Timer(1.0, paid.set).start()
+    assert wait() == [1]
+    assert 1.0 <= time.monotonic() - began < 3.5
+    never.set()
+
+
+def test_drain_defaults():
+    assert (lifecycle.DRAIN_SECONDS, lifecycle.PAYMENT_DRAIN_SECONDS) == (5.0, 30)
+    assert native_host.payment_drain({}) == 30 and native_host.payment_drain({"PAYMENT_DRAIN_SECONDS": "45"}) == 45
 
 
 def test_failed_work_is_not_counted_forever():
@@ -335,6 +386,18 @@ def test_settings_object_checks_idle_too(settings, value):
         replace(settings, idle_timeout_minutes=value)
 
 
+@pytest.mark.parametrize("value", ["4", "601", "-1", "30.5", "abc", "+30"])
+def test_bad_payment_drain_refuses_to_start(value, tmp_path, monkeypatch, settings):
+    for name, v in (("ADMIN_TOKEN", settings.admin_token), ("AGENT_TOKEN", settings.agent_token),
+                    ("AUDIT_HMAC_SALT", settings.audit_hmac_salt), ("VAULT_ACTIVE_KID", "k1"),
+                    ("VAULT_MASTER_KEYS", json.dumps(settings.master_keys)), ("PAYMENT_DRAIN_SECONDS", value)):
+        monkeypatch.setenv(name, v)
+    with pytest.raises(ConfigError, match="PAYMENT_DRAIN_SECONDS"):
+        Settings.from_env(tmp_path / "none")
+    monkeypatch.setenv("PAYMENT_DRAIN_SECONDS", "60")
+    assert Settings.from_env(tmp_path / "none").payment_drain_seconds == 60
+
+
 # ---- 진짜 서버 ----
 
 
@@ -408,6 +471,7 @@ def test_graceful_stop_works_without_state_file(controller, monkeypatch):  # noq
 
 def test_hung_server_is_killed_after_waiting(controller, monkeypatch):  # noqa: F811
     monkeypatch.setattr(native_host, "DRAIN_SECONDS", -3.5)
+    controller._drain = -3.5
     monkeypatch.setattr(native_host, "ask_shutdown", lambda *_: True)  # 받아들였다고 했지만 끝나지 않는다
     first = controller.start()
     assert controller.stop()["ok"] and native_host.create_time(first["pid"]) is None
@@ -459,70 +523,3 @@ def test_manual_serve_has_no_shutdown_path_and_ctrl_c_is_quiet(controller, repo)
     finally:
         p.kill()
         p.wait()
-
-
-@pytest.mark.parametrize("delay, finishes", [(2.0, True), (12.0, False)])
-def test_stop_during_outbound_call(controller, repo, delay, finishes, monkeypatch):  # noqa: F811
-    """진행 중인 호출은 5초까지 기다려 끝내고, 그 사이의 새 요청은 503. 더 오래 걸리면 기다리지 않고 끝난다."""
-    import http.server
-
-    arrived, orders = threading.Event(), []
-
-    class Slow(http.server.BaseHTTPRequestHandler):
-        def do_POST(self):
-            orders.append(self.rfile.read(int(self.headers["content-length"])))
-            arrived.set()
-            time.sleep(delay)
-            try:
-                self.send_response(201)
-                self.send_header("content-type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"order_id":"o1"}')
-            except OSError:
-                pass
-
-        def log_message(self, *_):
-            pass
-
-    shop = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
-    shop.daemon_threads = True
-    threading.Thread(target=shop.serve_forever, daemon=True).start()
-    target = f"127.0.0.1:{shop.server_port}"
-    with open(repo / ".env", "a", encoding="utf-8") as f:
-        f.write(f"ALLOW_LOCAL_MOCK=1\nMOCK_SHOP_URL=http://{target}\n")
-    env = dict(x.split("=", 1) for x in (repo / ".env").read_text(encoding="utf-8").splitlines())
-    first = controller.start()
-    assert first["running"], first
-    no_force(monkeypatch)
-    api = httpx.Client(base_url=f"http://127.0.0.1:{first['port']}", trust_env=False, timeout=20)
-    agent = {"authorization": f"Bearer {env['AGENT_TOKEN']}"}
-    alias = api.post("/admin/tokens", headers={"authorization": f"Bearer {env['ADMIN_TOKEN']}"}, json={
-        "type": "phone", "value": "010-1234-5678", "policy": {
-            "allowed_hosts": [target], "allowed_path_prefixes": ["/orders"], "allowed_methods": ["POST"],
-            "allowed_fields": ["body:phone"]}}).json()["alias"]
-    body = {"method": "POST", "url": f"http://{target}/orders", "json": {"phone": alias}}
-    with ThreadPoolExecutor(2) as pool:
-        call = pool.submit(lambda: api.post("/agent/call", headers=agent, json=body))
-        assert arrived.wait(5), call.result()
-        began = time.monotonic()
-        stop = pool.submit(controller.stop)
-        refused = None
-        while refused != 503 and time.monotonic() - began < 1.5:
-            refused = api.get("/agent/tokens", headers=agent).status_code
-        assert refused == 503
-        stopped = stop.result()
-        took = time.monotonic() - began
-        if finishes:
-            assert call.result().json()["status"] == 201 and took < 5
-        else:
-            try:  # 성공했다고 답하지만 않으면 된다
-                late = call.result()
-                assert late.status_code >= 500, late.text
-            except httpx.HTTPError:
-                pass
-            assert 4.5 < took < 8.5
-    assert stopped["ok"] and native_host.create_time(first["pid"]) is None and len(orders) == 1
-    log = native_host._paths()["log"].read_text(encoding="utf-8")
-    assert f"끝내지 못한 요청 {0 if finishes else 1}개" in log and not token_file().exists()
-    shop.shutdown()
-    shop.server_close()

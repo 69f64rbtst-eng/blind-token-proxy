@@ -305,20 +305,32 @@ def test_server_that_cannot_start_is_reported(controller, repo):
 
 
 @pytest.mark.parametrize("error", [OSError, TypeError])
-def test_server_is_not_left_running_when_state_cannot_be_saved(controller, monkeypatch, error):
-    children, original = [], Controller._spawn
+@pytest.mark.parametrize("name, started", [("native_host.json", 1), ("shutdown.token", 0)])
+def test_server_is_not_left_running_when_state_cannot_be_saved(controller, monkeypatch, error, name, started):
+    children, original, write = [], Controller._spawn, native_host._write_private
 
     def spawn(self):
         children.append(original(self))
         return children[-1]
 
-    def fail(*_):
-        raise error
+    def fail(path, *a, **kw):
+        if path.name == name:
+            raise error
+        return write(path, *a, **kw)
 
     monkeypatch.setattr(Controller, "_spawn", spawn)
     monkeypatch.setattr(native_host, "_write_private", fail)
     assert controller.start()["error"] == "START_FAILED"
-    assert children[0].poll() is not None
+    assert len(children) == started and all(c.poll() is not None for c in children)
+    assert native_host.read_shutdown_token() is None
+
+
+def test_log_keeps_earlier_lines(controller):
+    log = native_host._paths()["log"]
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("지난번 기록\n" * 50, encoding="utf-8")
+    assert controller.start()["running"] and controller.stop()["ok"]
+    assert log.read_text(encoding="utf-8").startswith("지난번 기록\n" * 50)
 
 
 def serve_http(port, body):
@@ -364,7 +376,7 @@ def test_server_started_elsewhere_is_left_alone(controller):
 
 
 def test_healthz_names_the_service(client):
-    assert client.http.get("/healthz").json() == {"ok": True, "service": "blind-token-proxy"}
+    assert client.http.get("/healthz").json() == {"ok": True, "service": "blind-token-proxy", "unknown_payments": 0}
 
 
 # ---- 남의 프로세스는 끄지 않는다 ----

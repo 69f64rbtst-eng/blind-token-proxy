@@ -11,6 +11,12 @@ const locked = chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTE
 
 class Failure extends Error {}
 
+// 애매한 번호(사업자·주문번호 모양)를 이번 대화에서만 그대로 보내는 예외. 탭마다, 글자까지 같은 값만.
+// 여기 메모리에만 두고 저장하지 않는다. 이 서비스 워커가 쉬러 들어가면 사라지고, 그러면 다시 가린다.
+const exceptions = new Map(); // tabId → { session, allowed: Set, offered: Set }
+const forgetAll = () => exceptions.clear();
+chrome.tabs.onRemoved.addListener((tabId) => exceptions.delete(tabId));
+
 async function settings() {
   await locked;
   return { port: 8000, token: "", domRestore: false, ...(await chrome.storage.local.get(["port", "token", "domRestore"])) };
@@ -30,20 +36,30 @@ async function proxy(path, body) {
     });
     data = await response.json();
   } catch {
+    forgetAll();
     throw new Failure("OFFLINE");
   }
   if (!response.ok) throw new Failure(typeof data?.error === "string" ? data.error : "OFFLINE");
   return data;
 }
 
-async function protect(text) {
+async function protect(text, tabId) {
   if (typeof text !== "string") throw new Failure("BAD_REQUEST");
-  const r = await proxy("tokenize", { text });
-  const valid = typeof r.text === "string" && Array.isArray(r.replacements) && r.replacements.every((x) =>
-    Number.isInteger(x.start) && Number.isInteger(x.end) && 0 <= x.start && x.start < x.end && x.end <= text.length &&
-    ALIAS.test(x.alias));
+  const kept = exceptions.get(tabId);
+  const allow = [...(kept?.allowed ?? [])].filter((v) => text.includes(v));
+  const r = await proxy("tokenize", allow.length ? { text, allow, session: kept.session } : { text });
+  const spot = (x) => Number.isInteger(x.start) && Number.isInteger(x.end) && 0 <= x.start && x.start < x.end &&
+    x.end <= text.length && ALIAS.test(x.alias);
+  const valid = typeof r.text === "string" && Array.isArray(r.replacements) && r.replacements.every(spot) &&
+    Array.isArray(r.gray_zone) && r.gray_zone.every(spot) && typeof r.session === "string";
   if (!valid) throw new Failure("BAD_RESPONSE");
-  return { text: r.text, replacements: r.replacements.map(({ start, end, alias }) => ({ start, end, alias })) };
+  const gray = [...new Set(r.gray_zone.map(({ start, end }) => text.slice(start, end)))];
+  // 확인하는 사이 새로고침이나 서버 끄기로 지워졌으면 옛 예외를 되살리지 않는다.
+  const now = exceptions.get(tabId);
+  const allowed = now?.session === r.session ? now.allowed : new Set();
+  if (gray.length || allowed.size) exceptions.set(tabId, { session: r.session, allowed, offered: new Set(gray) });
+  else exceptions.delete(tabId);
+  return { text: r.text, replacements: r.replacements.map(({ start, end, alias }) => ({ start, end, alias })), gray };
 }
 
 async function restore(aliases) {
@@ -80,7 +96,8 @@ function badge(tabId, code, editor) {
 
 async function status() {
   try {
-    await proxy("status", {});
+    const { session } = await proxy("status", {});
+    for (const [tabId, kept] of exceptions) if (kept.session !== session) exceptions.delete(tabId); // 서버를 껐다 켰다
     return "OK";
   } catch (e) {
     return e instanceof Failure ? e.message : "OFFLINE";
@@ -96,13 +113,27 @@ const FROM_PAGE = {
   },
   async protect({ text }, tabId) {
     try {
-      const result = await protect(text);
+      const result = await protect(text, tabId);
       badge(tabId, "OK", true);
       return result;
     } catch (e) {
       badge(tabId, "BLOCKED", true);
       throw e;
     }
+  },
+  // 방금 이 탭에서 애매하다고 나온 값만 받는다. 주민번호나 카드번호는 여기에 올 수 없고, 서버도 다시 거부한다.
+  async allowGray({ value }, tabId) {
+    const kept = exceptions.get(tabId);
+    if (typeof value !== "string" || !kept?.offered.has(value) || kept.allowed.size >= 20) {
+      throw new Failure("EXCEPTION_NOT_ALLOWED");
+    }
+    kept.allowed.add(value);
+    return {};
+  },
+  // 새 문서(새로고침 포함)이거나 다른 대화로 옮겼다.
+  async forgetGray(_, tabId) {
+    exceptions.delete(tabId);
+    return {};
   },
   async restoreInPage({ aliases }) {
     if (!(await settings()).domRestore) throw new Failure("DOM_RESTORE_OFF");
@@ -125,9 +156,11 @@ const FROM_POPUP = {
     return { code: await status() };
   },
   async server({ cmd }) {
+    if (cmd === "stop") forgetAll();
     return server(cmd);
   },
   async unpair() {
+    forgetAll();
     await chrome.storage.local.remove(["token", "domRestore"]);
     return {};
   },

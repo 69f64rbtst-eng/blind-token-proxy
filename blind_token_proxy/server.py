@@ -17,8 +17,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool, StrictInt, field_validator, model_validator
 
 from . import policy as rules
-from .approval_ui import create_approval_app
-from .approvals import Approvals
+from .approval_ui import create_approval_app, unknown_warning
+from .approvals import Approvals, Payments
 from .audit import Audit
 from .bot_approvals import build_bots, create_webhook_app
 from .config import Settings, load_env
@@ -181,7 +181,9 @@ def create_app(
     ledger = SpendLedger(db, settings.limit_utc_offset_hours)
     switch = KillSwitch(db)
     notifier = Notifier(settings.webhook_url, settings.webhook_kind, transport) if settings.webhook_url else None
-    engine = ProxyEngine(settings, vault, approvals, audit, ledger, switch, notifier, transport)
+    payments = Payments(db)
+    payments.recover()
+    engine = ProxyEngine(settings, vault, approvals, audit, ledger, switch, payments, notifier, transport)
     lifecycle = engine.lifecycle
     engine.bots = build_bots(settings, approvals, engine, audit, transport)
     is_approver = _approver(settings.approver_token)
@@ -198,6 +200,7 @@ def create_app(
     app.state.vault = vault
     app.state.approvals = approvals
     app.state.audit = audit
+    app.state.payments = payments
 
     @app.exception_handler(APIError)
     async def on_api_error(_: Request, e: APIError) -> JSONResponse:
@@ -223,7 +226,8 @@ def create_app(
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
-        return {"ok": True, "service": SERVICE, **({"shutting_down": True} if lifecycle.shutting_down else {})}
+        # 인증 없이 보이는 곳이라 건수만 알린다.
+        return {"ok": True, "service": SERVICE, "unknown_payments": payments.unknown_count(), **({"shutting_down": True} if lifecycle.shutting_down else {})}
 
     @app.post(SHUTDOWN_PATH)
     def shutdown(request: Request) -> JSONResponse:
@@ -413,6 +417,8 @@ def main(env_file: str = ".env") -> None:
     # access 로그는 끈다. DELETE /admin/tokens/{alias} 처럼 경로에 alias 가 들어갈 수 있다.
     app = create_app(settings, key_check=key_check, shutdown_token=shutdown_token)
     bots, lifecycle = app.state.engine.bots, app.state.engine.lifecycle
+    if unknown := app.state.payments.unknown_count():
+        print(f"경고: {unknown_warning(unknown)} (btp status 로 확인)", file=sys.stderr, flush=True)
 
     def serve_beside(side: FastAPI, port: int) -> None:
         """포트를 따로 쓰고 언제나 루프백에만 연다."""

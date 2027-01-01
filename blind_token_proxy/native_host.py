@@ -19,14 +19,14 @@ import struct
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO
 
 from .config import load_env
 from .keys import ConfigError
-from .lifecycle import DRAIN_SECONDS, SHUTDOWN_PATH
+from .lifecycle import DRAIN_SECONDS, PAYMENT_DRAIN_SECONDS, SHUTDOWN_PATH
 from .server import SERVICE
 
 HOST_NAME = "com.blindtokenproxy.host"
@@ -131,22 +131,72 @@ def _paths() -> dict[str, Path]:
         manifest = Path.home() / ".config/google-chrome/NativeMessagingHosts" / name
     return {
         "state": base / "native_host.json", "install": base / "native_host_install.json",
-        "lock": base / "native_host.lock", "token": base / "shutdown.token", "log": base / "server.log",
+        "lock": base / "native_host.lock", "token": base / "shutdown.token",
+        "acl_warning": base / "shutdown.token.acl-warning", "log": base / "server.log",
         "wrapper": base / ("native_host.bat" if WINDOWS else "native_host.sh"), "manifest": manifest,
     }
 
 
-def _write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
-    """다 쓴 뒤에 한 번에 바꿔 끼운다. 반쯤 쓴 파일이 보이지 않는다."""
+def _write_private(path: Path, data: bytes, mode: int = 0o600, protect: Callable[[Path], object] | None = None) -> None:
+    """다 쓴 뒤에 한 번에 바꿔 끼운다. 반쯤 쓴 파일이 보이지 않는다. protect 는 내용을 쓰기 전에 부른다."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
         temporary.touch(mode, exist_ok=False)  # 내용을 쓰기 전에 권한부터 정한다
+        if protect:
+            protect(temporary)
         temporary.write_bytes(data)
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _only_me(path: Path) -> bool:
+    """Windows 에서 파일을 지금 사용자만 읽고 쓰게 한다. 다른 OS 는 만들 때의 0600 으로 충분하다."""
+    if not WINDOWS:
+        return True
+    tools = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"
+    options: dict[str, Any] = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 5,
+                               "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    try:
+        # 이름은 언어와 도메인에 따라 달라지므로 SID 로 적는다.
+        who = subprocess.run([str(tools / "whoami.exe"), "/user", "/fo", "csv", "/nh"], **options)
+        sid = re.search(rb"S-1-[0-9\-]{3,180}", who.stdout)
+        if who.returncode or sid is None:
+            return False
+        grant = f"*{sid[0].decode('ascii')}:F"
+        done = subprocess.run([str(tools / "icacls.exe"), str(path), "/inheritance:r", "/grant:r", grant], **options)
+        return done.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def write_shutdown_token(token: str) -> bool:
+    """종료 토큰을 남긴다. 권한을 좁히지 못해도 켜는 것은 막지 않고, 로그와 btp doctor 로 알린다."""
+    paths, narrowed = _paths(), []
+
+    def protect(path: Path) -> None:
+        try:
+            narrowed.append(_only_me(path))
+        except Exception:  # 무엇이 잘못돼도 서버를 켜는 일은 막지 않는다
+            narrowed.append(False)
+
+    _write_private(paths["token"], token.encode("ascii"), protect=protect)
+    with contextlib.suppress(OSError):
+        if narrowed[0]:
+            paths["acl_warning"].unlink(missing_ok=True)
+        else:
+            _write_private(paths["acl_warning"], b"")
+            with paths["log"].open("a", encoding="utf-8") as log:
+                log.write("경고: shutdown.token 을 내 계정 전용으로 바꾸지 못했습니다. btp doctor 를 보세요.\n")
+    return narrowed[0]
+
+
+def payment_drain(env: Mapping[str, str]) -> float:
+    """서버가 결제를 기다려 주는 시간. 잘못된 값이면 서버가 켜지지 않으므로 기본값으로 본다."""
+    value = env.get("PAYMENT_DRAIN_SECONDS") or ""
+    return int(value) if re.fullmatch(r"[0-9]{1,3}", value) else PAYMENT_DRAIN_SECONDS
 
 
 def _read_json(path: Path) -> Any:
@@ -320,10 +370,11 @@ def ask_shutdown(host: str, port: int) -> bool:
         connection.close()
 
 
-def shut_down(host: str, port: int, pid: int | None, created: str | None) -> bool:
+def shut_down(host: str, port: int, pid: int | None, created: str | None, drain: float) -> bool:
     """먼저 부탁하고, 안 되면 PID 와 생성 시각을 다시 확인한 뒤 강제로 끝낸다. 끝난 것을 확인하면 True."""
     if ask_shutdown(host, port):
-        deadline = time.monotonic() + DRAIN_SECONDS + 4
+        # 결제가 없으면 5초 안에 끝난다. 결제 중이면 서버가 기다리는 만큼 여기서도 기다려, 중간에 죽이지 않는다.
+        deadline = time.monotonic() + max(DRAIN_SECONDS, drain) + 4
         while time.monotonic() < deadline:
             if (pid is None or create_time(pid) != created) and probe(host, port) not in ("ours", "stopping"):
                 return True
@@ -356,6 +407,8 @@ class Controller:
         if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) < 65536:
             raise ConfigError("CONFIG_ERROR")
         self._host, self._port = "::1" if bind == "::1" else "127.0.0.1", int(port)
+        self._drain = payment_drain(env)
+        self._shutdown_token = ""
 
     def _load(self) -> Managed | None:
         data = _read_json(self._paths["state"])
@@ -383,7 +436,7 @@ class Controller:
 
     def start(self) -> dict[str, Any]:
         with _lock(self._paths["lock"]):
-            deadline = time.monotonic() + DRAIN_SECONDS + 4
+            deadline = time.monotonic() + max(DRAIN_SECONDS, self._drain) + 4
             while probe(self._host, self._port) == "stopping" and time.monotonic() < deadline:
                 time.sleep(0.1)  # 유휴 종료가 막 시작됐다. 곧 꺼질 서버를 켜져 있다고 답하지 않는다
             now = self.status()
@@ -395,29 +448,40 @@ class Controller:
                 return {**now, "ok": False}
             if not (self._repo / ".env").is_file():
                 return self.status("ENV_MISSING")
-            child = self._spawn()
+            self._shutdown_token = secrets.token_urlsafe(32)  # 켤 때마다 새로 만든다
+            try:
+                # 띄우기 전에 적는다. 적지 못하면 나중에 끌 수 없으므로 켜지 않는다. 띄운 뒤에는 로그를 건드리지
+                # 않는다. Windows 에서는 두 프로그램이 같은 로그에 이어 쓰면 서로 덮어쓴다.
+                self._trim_log()
+                write_shutdown_token(self._shutdown_token)
+                child = self._spawn()
+            except Exception:
+                self._forget()
+                return self.status("START_FAILED")
             created = create_time(child.pid)
             if created is None:
                 child.kill()
                 child.wait(STOP_SECONDS)
+                self._forget()
                 return self.status("START_FAILED")
             try:
                 _write_private(self._paths["state"], json.dumps({
                     "pid": child.pid, "create_time": created, "repo_dir": str(self._repo), "port": self._port,
                 }).encode())
-                _write_private(self._paths["token"], self._shutdown_token.encode("ascii"))
-            except Exception:  # 적어 두지 못하면 나중에 끌 수 없으므로 켜지 않는다
+            except Exception:
                 child.kill()
                 child.wait(STOP_SECONDS)
                 self._forget()
                 return self.status("START_FAILED")
             return self._wait(child)
 
-    def _spawn(self) -> subprocess.Popen:
-        self._shutdown_token = secrets.token_urlsafe(32)  # 켤 때마다 새로 만든다
+    def _trim_log(self) -> None:
         log = self._paths["log"]
         if log.exists() and log.stat().st_size > MAX_LOG:
             log.unlink()
+
+    def _spawn(self) -> subprocess.Popen:
+        log = self._paths["log"]
         flags: dict[str, Any] = {"start_new_session": True}
         attempts = [flags]
         if WINDOWS:
@@ -426,6 +490,7 @@ class Controller:
             attempts = [{"creationflags": base | subprocess.CREATE_BREAKAWAY_FROM_JOB}, {"creationflags": base}]
         fd = os.open(log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
         try:
+            os.lseek(fd, 0, os.SEEK_END)  # Windows 에서 자식은 O_APPEND 를 물려받지 못해, 그대로 두면 처음부터 덮어쓴다
             for number, options in enumerate(attempts, 1):
                 try:
                     return subprocess.Popen(
@@ -462,7 +527,8 @@ class Controller:
                 self._forget()  # 내가 켠 프로세스는 이미 없고 PID 만 다른 프로그램이 쓰고 있다
                 return self.status("PID_MISMATCH")
             # 팝업을 닫았다 열면 이 호스트는 켤 때와 다른 프로세스다. 필요한 것은 모두 파일에서 읽는다.
-            if not shut_down(self._host, state.port if state else self._port, state.pid if current else None, current):
+            if not shut_down(self._host, state.port if state else self._port, state.pid if current else None, current,
+                             self._drain):
                 return self.status("STOP_FAILED")
             self._forget()
             deadline = time.monotonic() + STOP_SECONDS
@@ -577,8 +643,10 @@ def uninstall() -> bool:
     data, stopped = _read_json(paths["state"]), False
     if isinstance(data, dict) and type(data.get("pid")) is int and create_time(data["pid"]) == data.get("create_time"):
         port = data.get("port")
+        repo = (_read_json(paths["install"]) or {}).get("repo_dir")
+        env = load_env(Path(repo) / ".env") if isinstance(repo, str) else {}
         stopped = shut_down("127.0.0.1", port if type(port) is int and 0 < port < 65536 else 8000,
-                            data["pid"], data["create_time"])
+                            data["pid"], data["create_time"], payment_drain(env))
         if not stopped:
             raise ConfigError("스위치로 켠 서버를 끄지 못해 지우지 않았습니다. 작업 관리자에서 끈 뒤 다시 하세요.")
     if WINDOWS:

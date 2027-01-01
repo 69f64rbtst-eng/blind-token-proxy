@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS tokens (
   id TEXT PRIMARY KEY,
   alias TEXT NOT NULL UNIQUE,
   mode TEXT NOT NULL CHECK(mode IN ('opaque','fpt')),
-  type TEXT NOT NULL CHECK(type IN ('addr','phone','acct','card','name','email','rrn')),
+  type TEXT NOT NULL CHECK(type IN ('addr','phone','acct','card','name','email','rrn','num')),
   kid TEXT NOT NULL,
   wrapped_dek BLOB,
   ciphertext BLOB,
@@ -63,13 +63,13 @@ MAX_BROWSER_TOKENS = 500
 HINT_FIELDS = {
     "addr": ("region", "is_remote_area"), "phone": ("last4",),
     "acct": ("bank", "last4"), "card": ("last4",),
-    "name": (), "email": (), "rrn": (),
+    "name": (), "email": (), "rrn": (), "num": (),
 }
 _SIDO = re.compile(
     r"(?:서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주"
     r"|[가-힣]{2,4}(?:특별시|광역시|특별자치시|특별자치도)|(?:경기|강원|충청[남북]|전라[남북]|경상[남북]|제주)도)"
 )
-_OPAQUE = r"tok_(?:addr|phone|acct|card|name|email|rrn)_[0-9a-f]{12}"
+_OPAQUE = r"tok_(?:addr|phone|acct|card|name|email|rrn|num)_[0-9a-f]{12}"
 _ANY_SHAPE = "|".join([_OPAQUE, *FPT_SHAPES.values()])
 
 
@@ -146,6 +146,7 @@ def check_value(type_: str, raw: str) -> None:
         # 0 뿐인 값은 응답의 온갖 숫자를 가리므로 받지 않는다
         "acct": lambda: re.fullmatch(r"[0-9]{8,16}", value) and len(value.lstrip("0")) >= 6,
         "card": lambda: re.fullmatch(r"[0-9]{12,19}", value) and value[0] != "0" and luhn_valid(value),
+        "num": lambda: re.fullmatch(r"[0-9]{13,19}", value) and len(value.lstrip("0")) >= 6,
         "rrn": lambda: re.fullmatch(r"[0-9]{6}[1-8][0-9]{6}", value),
         # 한 글자 이름은 응답의 온갖 글자를 가리므로 받지 않는다
         "name": lambda: re.fullmatch(r"[^\W\d_](?:[ .'·\-]?[^\W\d_]){1,49}", unicodedata.normalize("NFC", raw)),
@@ -199,16 +200,16 @@ class Vault:
         db.execute("INSERT OR REPLACE INTO control VALUES ('active_kid', ?)", (kid,))
 
     def _widen_types(self) -> None:
-        """v0.2 의 DB 는 새 종류(rrn)를 CHECK 로 막는다. CHECK 는 고칠 수 없어 표를 한 트랜잭션으로 옮긴다."""
+        """예전 DB 는 새 종류(rrn·num)를 CHECK 로 막는다. CHECK 는 고칠 수 없어 표를 한 트랜잭션으로 옮긴다."""
         with self._db.tx() as db:
             old = db.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tokens'").fetchone()
-            if "'rrn'" in old["sql"]:
+            if "'num'" in old["sql"]:
                 return
             names = ", ".join(r["name"] for r in db.execute("PRAGMA table_info(tokens)"))
-            db.execute("ALTER TABLE tokens RENAME TO tokens_v02")
+            db.execute("ALTER TABLE tokens RENAME TO tokens_old")
             db.execute(_SCHEMA.split(";")[0])
-            db.execute(f"INSERT INTO tokens ({names}) SELECT {names} FROM tokens_v02")
-            db.execute("DROP TABLE tokens_v02")
+            db.execute(f"INSERT INTO tokens ({names}) SELECT {names} FROM tokens_old")
+            db.execute("DROP TABLE tokens_old")
 
     def _real_hash(self, type_: str, raw: str, purpose: str = "") -> str:
         message = f"{purpose}{type_}:{normalize(type_, raw)}".encode()
@@ -342,13 +343,13 @@ class Vault:
 
     def begin_execution(
         self, fp: str, tokens: list[Token], approval_id: str | None,
-        steps: Iterable[Callable[[sqlite3.Connection], None]] = (),
+        steps: Iterable[Callable[[sqlite3.Connection], None]] = (), key: str | None = None,
     ) -> str:
         """지문 등록, 횟수 차감, steps(승인 소비·한도 차감 등)를 한 트랜잭션으로 한다.
 
         하나라도 예외를 내면 전부 되돌아간다. 업스트림 멱등 키를 돌려준다.
         """
-        key, now = str(uuid.uuid4()), now_iso()
+        key, now = key or str(uuid.uuid4()), now_iso()
         with self._db.tx() as db:
             db.execute("DELETE FROM executions WHERE expires_at <= ?", (now,))
             if db.execute("SELECT 1 FROM executions WHERE fingerprint = ?", (fp,)).fetchone():

@@ -14,7 +14,8 @@ from collections.abc import Callable, Iterator
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-DRAIN_SECONDS = 5.0
+DRAIN_SECONDS = 5.0  # 일반 요청
+PAYMENT_DRAIN_SECONDS = 30  # 결제·변경 요청의 기본값
 SHUTDOWN_PATH = "/_btp/shutdown"
 # 살아 있는지만 묻는 확인. 일로 세지 않으므로 유휴 타이머를 되돌리지 않는다.
 QUIET_PATHS = frozenset({"/healthz", "/readyz", "/ext/status", SHUTDOWN_PATH})
@@ -26,10 +27,11 @@ class ShuttingDown(Exception):
 
 
 class Lifecycle:
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, clock: Callable[[], float] = time.monotonic, payment_drain: float = PAYMENT_DRAIN_SECONDS):
         self._lock = threading.Condition()
         self._clock = clock
-        self._active = 0
+        self._active = self._paying = 0
+        self._payment_drain = payment_drain
         self._last = clock()
         self._stopping = False
         self._on_drained: Callable[[int], None] | None = None
@@ -61,6 +63,18 @@ class Lifecycle:
                 self._last = self._clock()
                 self._lock.notify_all()
 
+    @contextlib.contextmanager
+    def payment(self) -> Iterator[None]:
+        """하던 일 가운데 결제·변경 요청을 보내는 구간. 종료할 때 더 오래 기다린다."""
+        with self._lock:
+            self._paying += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._paying -= 1
+                self._lock.notify_all()
+
     def begin(self) -> bool:
         """종료로 들어간다. 이미 들어갔으면 False."""
         with self._lock:
@@ -75,7 +89,11 @@ class Lifecycle:
 
     def _drain(self) -> None:
         with self._lock:
+            began = self._clock()
             self._lock.wait_for(lambda: self._active == 0, DRAIN_SECONDS)
+            if self._paying:
+                self._lock.wait_for(lambda: self._paying == 0, began + self._payment_drain - self._clock())
+                self._lock.wait_for(lambda: self._active == 0, 1.0)  # 방금 끝난 결제의 답을 보낼 시간
             left = self._active
         if self._on_drained:
             self._on_drained(left)
