@@ -46,6 +46,7 @@ def assert_clean(*blobs) -> None:
 def settings(tmp_path) -> Settings:
     return Settings(
         admin_token=secrets.token_urlsafe(24), agent_token=secrets.token_urlsafe(24),
+        approver_token=secrets.token_urlsafe(24),
         master_keys={k: Fernet.generate_key().decode() for k in ("k1", "k2")}, active_kid="k1",
         audit_hmac_salt=secrets.token_hex(32), db_path=str(tmp_path / "vault.db"),
         mock_shop_db_path=str(tmp_path / "shop.db"), allow_local_mock=True,
@@ -87,7 +88,9 @@ class Api:
         self.http = TestClient(self.app)
 
     def auth_admin(self) -> dict:
-        return {"Authorization": f"Bearer {self.settings.admin_token}"}
+        """사람 운영자: 관리자 토큰과 승인 비밀을 모두 갖고 있다."""
+        return {"Authorization": f"Bearer {self.settings.admin_token}",
+                "X-Approver-Token": self.settings.approver_token or ""}
 
     def auth_agent(self) -> dict:
         return {"Authorization": f"Bearer {self.settings.agent_token}"}

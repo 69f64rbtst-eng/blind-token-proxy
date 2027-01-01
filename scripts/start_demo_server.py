@@ -5,7 +5,7 @@
     python scripts/start_demo_server.py approve    기다리는 주문 승인 (다른 터미널에서)
     python scripts/start_demo_server.py orders     상점이 실제로 받은 값 보기 (더미 값이 화면에 나옴)
 
-시작할 때마다 DB 를 새로 만들어 같은 장면을 다시 찍을 수 있다. 접속용 토큰 두 개만
+시작할 때마다 DB 를 새로 만들어 같은 장면을 다시 찍을 수 있다. 접속용 토큰만
 data/demo/tokens.json 에 남겨, Claude Desktop 설정을 매번 고치지 않아도 되게 한다.
 """
 from __future__ import annotations
@@ -49,12 +49,14 @@ DUMMY = (
 def tokens() -> dict[str, str]:
     """접속용 토큰을 읽는다. 없으면 만든다."""
     path = DATA / "tokens.json"
-    if not path.exists():
+    saved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    missing = {k: secrets.token_urlsafe(32) for k in ("admin", "agent", "approver") if k not in saved}
+    if missing:  # v0.1 에서 만든 파일에는 approver 가 없다. 있던 값은 그대로 둔다
         DATA.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({k: secrets.token_urlsafe(32) for k in ("admin", "agent")}, f)
-    return json.loads(path.read_text(encoding="utf-8"))
+            json.dump(saved | missing, f)
+    return saved | missing
 
 
 def desktop_config() -> dict[str, Any]:
@@ -93,7 +95,9 @@ def approve(approval_id: str | None) -> int:
             for a in chosen:
                 print("  " + describe(a))
             return 1
-        admin.post(f"/admin/approvals/{chosen[0]['id']}/approve").raise_for_status()
+        admin.post(
+            f"/admin/approvals/{chosen[0]['id']}/approve", headers={"X-Approver-Token": tokens()["approver"]},
+        ).raise_for_status()
         print("승인했습니다: " + describe(chosen[0]))
     return 0
 
@@ -133,7 +137,7 @@ def fresh_settings(**options: Any) -> Settings:
         for path in DATA.glob(name + "*"):
             path.unlink()
     return Settings(
-        admin_token=access["admin"], agent_token=access["agent"],
+        admin_token=access["admin"], agent_token=access["agent"], approver_token=access["approver"],
         # DB 를 매번 새로 만들므로 금고 키도 저장하지 않고 메모리에만 둔다.
         master_keys={"k1": Fernet.generate_key().decode()}, active_kid="k1",
         audit_hmac_salt=secrets.token_hex(32), db_path=str(DATA / "vault.db"),

@@ -91,6 +91,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as tmp:
             settings = Settings(
                 admin_token=secrets.token_urlsafe(24), agent_token=secrets.token_urlsafe(24),
+                approver_token=secrets.token_urlsafe(24),
                 master_keys={k: Fernet.generate_key().decode() for k in ("k1", "k2")},
                 active_kid="k2", audit_hmac_salt=secrets.token_hex(32),
                 db_path=str(Path(tmp) / "vault.db"), mock_shop_db_path=str(Path(tmp) / "shop.db"),
@@ -121,6 +122,7 @@ def _run(settings, shop_url, proxy_url, say, show, collected) -> bool:
             event_hooks={"response": [lambda r: (r.read(), collected.append([dict(r.headers), r.text]))]},
         )
 
+    human = {"X-Approver-Token": settings.approver_token}  # 승인하는 사람만 가진 비밀
     with client(settings.admin_token) as admin, client(settings.agent_token) as agent:
         say("\n[1/7] 토큰 발급 (관리자)")
         alias = {}
@@ -166,7 +168,7 @@ def _run(settings, shop_url, proxy_url, say, show, collected) -> bool:
              | {"fields": [f["field"] for f in summary["fields"]]})
 
         say("\n[4/7] 관리자가 승인")
-        show(admin.post(f"/admin/approvals/{approval['id']}/approve").json())
+        show(admin.post(f"/admin/approvals/{approval['id']}/approve", headers=human).json())
 
         say("\n[5/7] 같은 요청 재시도 → 실행, 응답은 마스킹")
         r = call(order)
@@ -175,7 +177,7 @@ def _run(settings, shop_url, proxy_url, say, show, collected) -> bool:
         say(f"   HTTP {r.status_code}")
         say(f"   message: {body['message']}")
         show({"shipping": body["shipping"], "echo": body["echo"]})
-        for type_, a in alias.items():
+        for a in alias.values():
             say(f"   {a} 로 가려진 곳: {r.text.count(a)}")
 
         say("\n[6/7] 공격 시도")

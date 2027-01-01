@@ -1,0 +1,14 @@
+{
+  "method": "POST",
+  "url": "https://api.tosspayments.com/v1/virtual-accounts",
+  "json": {
+    "amount": 15000,
+    "orderId": "demo-0001",
+    "orderName": "감귤 5kg",
+    "bank": "20",
+    "validHours": 24,
+    "customerName": "tok_name_...",
+    "customerMobilePhone": "tok_phone_...",
+    "customerEmail": "tok_email_..."
+  }
+}

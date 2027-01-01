@@ -38,6 +38,18 @@ class Leaf:
     value: Any
 
 
+_ONE_TIME = {"cvc", "cvv", "cvn", "csc", "cvc2", "cvv2", "otp", "pin", "password", "passwd", "passcode"}
+
+
+def one_time_secret(field: str) -> bool:
+    """CVC·OTP·비밀번호 자리인가. 이런 값은 금고에 두지 않는다(데이터 최소화)."""
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", field.partition(":")[2]).lower()
+    return bool(
+        _ONE_TIME & set(re.split(r"[^a-z0-9]+", name))
+        or re.search(r"auth_?code|verif\w*_?code|security_?code|one_?time|인증번호|비밀번호|보안코드", name)
+    )
+
+
 def header_forbidden(name: str) -> bool:
     return name in FORBIDDEN_HEADERS or name.startswith("x-forwarded-")
 
@@ -74,7 +86,7 @@ def find_aliases(leaves: list[Leaf], pattern: re.Pattern[str]) -> list[tuple[str
     ]
 
 
-def _path_allowed(path: str, prefixes: list[str]) -> bool:
+def path_allowed(path: str, prefixes: list[str]) -> bool:
     return any(path == p or path.startswith(p.rstrip("/") + "/") for p in prefixes)
 
 
@@ -93,7 +105,7 @@ def check_tokens(
             raise PolicyDenied("HOST_NOT_ALLOWED")
         if method not in t.policy["allowed_methods"]:
             raise PolicyDenied("METHOD_NOT_ALLOWED")
-        if not _path_allowed(target.path, t.policy["allowed_path_prefixes"]):
+        if not path_allowed(target.path, t.policy["allowed_path_prefixes"]):
             raise PolicyDenied("PATH_NOT_ALLOWED")
     for alias, field in found:
         if field not in known[alias].policy["allowed_fields"]:
@@ -122,7 +134,7 @@ def _single(leaves: list[Leaf], field: str) -> Any:
     return values[0] if len(values) == 1 else None
 
 
-def _amount(value: Any) -> int | None:
+def parse_amount(value: Any) -> int | None:
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,15}", value):
         value = int(value)
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _MAX_AMOUNT:
@@ -142,7 +154,7 @@ def read_amount(leaves: list[Leaf], tokens: Iterable[Token]) -> tuple[int | None
     policy = next((t.policy for t in tokens if t.policy["max_amount"] is not None), None)
     currency = _single(leaves, policy["currency_field"] if policy else "body:currency")
     return (
-        _amount(_single(leaves, policy["amount_field"] if policy else "body:amount")),
+        parse_amount(_single(leaves, policy["amount_field"] if policy else "body:amount")),
         currency if isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency) else None,
     )
 
@@ -151,7 +163,9 @@ def check_mandate(leaves: list[Leaf], tokens: list[Token]) -> Mandate:
     needs_approval = False
     for t in tokens:
         p = t.policy
-        amount = _amount(_single(leaves, p["amount_field"]))
+        if p.get("amountless") and any(leaf.field == p["amount_field"] for leaf in leaves):
+            raise PolicyDenied("AMOUNT_NOT_ALLOWED")
+        amount = parse_amount(_single(leaves, p["amount_field"]))
         if amount is None and (p["max_amount"] is not None or p["approval_threshold"] is not None):
             raise PolicyDenied("MANDATE_AMOUNT_MISSING")
         if p["max_amount"] is not None and amount > p["max_amount"]:

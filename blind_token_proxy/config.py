@@ -9,12 +9,17 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from cryptography.fernet import Fernet
 
+from .keys import PROVIDERS, ConfigError, get_provider, read_secret
+from .limits import SpendRule, parse_rules
+from .netguard import SSRFBlocked, split_host_entry
 
-class ConfigError(Exception):
-    """메시지에 설정값을 넣지 않는다."""
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+ENVIRONMENTS = ("dev", "test", "prod")
+_PLACEHOLDER = re.compile(r"change.?me|placeholder|dummy|example|password|replace.?me|your.?(?:token|secret|key)", re.I)
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,19 @@ class Settings:
     default_ttl_seconds: int = 900
     approval_ttl_seconds: int = 120
     max_denied_attempts: int = 5
+    btp_env: str = "dev"
+    key_provider: str = "env"
+    # 승인·재개에 쓰는 별도 비밀. 없으면 아무도 승인할 수 없다(403).
+    approver_token: str | None = field(default=None, repr=False)
+    allowed_domains: tuple[str, ...] = ()  # 비어 있으면 토큰 정책만 본다. prod 에서는 필수
+    spend_limits: tuple[SpendRule, ...] = ()
+    limit_utc_offset_hours: int = 9  # 하루·한 달을 가르는 시각. 기본은 한국 시간
+    strict_response_schema: bool = False
+    allow_nonlocal_bind: bool = False
+    max_pending_approvals: int = 20
+    approval_ui_port: int = 8002  # 0 이면 승인 화면을 켜지 않는다
+    webhook_url: str | None = field(default=None, repr=False)
+    webhook_kind: str = "generic"
 
     def __post_init__(self) -> None:
         for name in ("admin_token", "agent_token"):
@@ -59,31 +77,81 @@ class Settings:
                 Fernet(key)
         except (ValueError, TypeError):
             raise ConfigError("VAULT_MASTER_KEYS 에 올바르지 않은 Fernet 키가 있습니다.") from None
+        if self.btp_env not in ENVIRONMENTS:
+            raise ConfigError("BTP_ENV 는 dev, test, prod 중 하나여야 합니다.")
+        if self.key_provider not in PROVIDERS:
+            raise ConfigError("KEY_PROVIDER 는 " + ", ".join(PROVIDERS) + " 중 하나여야 합니다.")
+        if self.approver_token is not None:
+            if len(self.approver_token) < 16:
+                raise ConfigError("APPROVER_TOKEN 은 16자 이상이어야 합니다.")
+            if self.approver_token in (self.admin_token, self.agent_token):
+                raise ConfigError("APPROVER_TOKEN 은 ADMIN_TOKEN·AGENT_TOKEN 과 달라야 합니다.")
+        try:
+            for entry in self.allowed_domains:
+                split_host_entry(entry)
+        except SSRFBlocked:
+            raise ConfigError("ALLOWED_DOMAINS 에 올바르지 않은 항목이 있습니다.") from None
+        if self.webhook_kind not in ("generic", "slack"):
+            raise ConfigError("WEBHOOK_KIND 는 generic 또는 slack 이어야 합니다.")
+        if not -12 <= self.limit_utc_offset_hours <= 14:
+            raise ConfigError("LIMIT_UTC_OFFSET_HOURS 는 -12 에서 14 사이여야 합니다.")
+        if self.proxy_host not in LOOPBACK and not self.allow_nonlocal_bind:
+            raise ConfigError("PROXY_HOST 가 루프백이 아닙니다. 정말 필요하면 ALLOW_NONLOCAL_BIND=1 을 함께 쓰세요.")
+        if self.btp_env == "prod":
+            self._check_prod()
+
+    def _check_prod(self) -> None:
+        """운영에서 위험한 설정이면 기동하지 않는다."""
+        if PROVIDERS[self.key_provider].plaintext:
+            raise ConfigError("BTP_ENV=prod 에서는 KEY_PROVIDER=env(평문 키)를 쓸 수 없습니다.")
+        if not self.approver_token:
+            raise ConfigError("BTP_ENV=prod 에서는 APPROVER_TOKEN 이 필요합니다.")
+        for name in ("admin_token", "agent_token", "approver_token", "audit_hmac_salt"):
+            value = getattr(self, name)
+            if weak_secret(value):
+                raise ConfigError(f"{name.upper()} 이 짧거나 예시 값으로 보입니다. btp gen-env 로 새로 만드세요.")
+        if not self.allowed_domains:
+            raise ConfigError("BTP_ENV=prod 에서는 ALLOWED_DOMAINS 가 필요합니다.")
+        if self.allow_local_mock:
+            raise ConfigError("BTP_ENV=prod 에서는 ALLOW_LOCAL_MOCK 을 켤 수 없습니다.")
+        if not self.strict_response_schema:
+            raise ConfigError("BTP_ENV=prod 에서는 RESPONSE_SCHEMA=strict 여야 합니다.")
 
     @classmethod
     def from_env(cls, env_file: str | Path = ".env") -> Settings:
         """프로세스 환경변수가 .env 파일보다 우선한다."""
-        env = {**_read_env_file(Path(env_file)), **os.environ}
+        env = load_env(env_file)
 
         def required(name: str) -> str:
-            if not env.get(name):
+            value = read_secret(env, name)
+            if not value:
                 raise ConfigError(f"{name} 이(가) 없습니다. .env.example 을 참고하세요.")
-            return env[name]
+            return value
 
-        try:
-            keys = json.loads(required("VAULT_MASTER_KEYS"))
-        except ValueError:
-            keys = None
-        if not isinstance(keys, dict):
-            raise ConfigError("VAULT_MASTER_KEYS 는 JSON 객체여야 합니다.")
+        mode, provider_name = env.get("BTP_ENV") or "dev", env.get("KEY_PROVIDER") or "env"
+        provider = get_provider(provider_name, env)
+        if mode == "prod" and (provider.plaintext or env.get("VAULT_MASTER_KEYS")):
+            raise ConfigError("BTP_ENV=prod 에서는 마스터 키를 환경변수나 .env 에 둘 수 없습니다(KEY_PROVIDER 참고).")
+        material = provider.load()
 
-        options = {}
+        schema = env.get("RESPONSE_SCHEMA") or ("strict" if mode == "prod" else "loose")
+        if schema not in ("strict", "loose"):
+            raise ConfigError("RESPONSE_SCHEMA 는 strict 또는 loose 여야 합니다.")
+        options: dict[str, Any] = {
+            "btp_env": mode, "key_provider": provider_name, "strict_response_schema": schema == "strict",
+            "approver_token": read_secret(env, "APPROVER_TOKEN"),
+            "toss_test_secret_key": read_secret(env, "TOSS_TEST_SECRET_KEY"),
+            "webhook_url": read_secret(env, "WEBHOOK_URL"),
+        }
         for name, convert in (
-            ("TOSS_TEST_SECRET_KEY", str), ("DB_PATH", str), ("MOCK_SHOP_DB_PATH", str), ("PROXY_HOST", str), ("PROXY_PORT", int),
+            ("DB_PATH", str), ("MOCK_SHOP_DB_PATH", str), ("PROXY_HOST", str), ("PROXY_PORT", int),
             ("MOCK_SHOP_URL", str), ("ALLOW_LOCAL_MOCK", lambda v: v == "1"),
             ("REQUEST_TIMEOUT_SECONDS", float), ("CONNECT_TIMEOUT_SECONDS", float),
             ("MAX_REQUEST_BYTES", int), ("MAX_RESPONSE_BYTES", int), ("MAX_JSON_DEPTH", int),
             ("DEFAULT_TTL_SECONDS", int), ("APPROVAL_TTL_SECONDS", int), ("MAX_DENIED_ATTEMPTS", int),
+            ("ALLOWED_DOMAINS", lambda v: tuple(x.strip() for x in v.split(",") if x.strip())),
+            ("SPEND_LIMITS", parse_rules), ("LIMIT_UTC_OFFSET_HOURS", int),
+            ("ALLOW_NONLOCAL_BIND", lambda v: v == "1"), ("MAX_PENDING_APPROVALS", int), ("APPROVAL_UI_PORT", int), ("WEBHOOK_KIND", str),
         ):
             if env.get(name):
                 try:
@@ -93,11 +161,19 @@ class Settings:
         return cls(
             admin_token=required("ADMIN_TOKEN"),
             agent_token=required("AGENT_TOKEN"),
-            master_keys=keys,
-            active_kid=required("VAULT_ACTIVE_KID"),
+            master_keys=material.keys,
+            active_kid=material.active_kid,
             audit_hmac_salt=required("AUDIT_HMAC_SALT"),
             **options,
         )
+
+
+def weak_secret(value: str) -> bool:
+    return len(value) < 32 or len(set(value)) < 10 or _PLACEHOLDER.search(value) is not None
+
+
+def load_env(env_file: str | Path = ".env") -> dict[str, str]:
+    return {**_read_env_file(Path(env_file)), **os.environ}
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -122,6 +198,7 @@ def main(argv: list[str]) -> int:
     keys = {kid: Fernet.generate_key().decode() for kid in ("k1", "k2")}
     print(f"ADMIN_TOKEN={secrets.token_urlsafe(32)}")
     print(f"AGENT_TOKEN={secrets.token_urlsafe(32)}")
+    print(f"APPROVER_TOKEN={secrets.token_urlsafe(32)}")
     print(f"VAULT_MASTER_KEYS={json.dumps(keys, separators=(',', ':'))}")
     print("VAULT_ACTIVE_KID=k1")
     print(f"AUDIT_HMAC_SALT={secrets.token_hex(32)}")

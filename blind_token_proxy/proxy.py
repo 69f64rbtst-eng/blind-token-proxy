@@ -1,24 +1,32 @@
 """POST /agent/call 파이프라인.
 
-검증 → 정책 → 승인 → 리플레이·차감 → 주입 → egress canary → IP 고정 전송 → 마스킹 → 재스캔
+정지 확인 → 검증 → 정책·한도 → 리플레이 → 승인 → 승인 소비·차감(한 트랜잭션) → 주입 → egress canary
+→ IP 고정 전송 → 마스킹 → 응답 필드 허용 목록 → 재스캔
 """
 from __future__ import annotations
 
 import json
 import logging
 import re
+import sqlite3
+import threading
 import time
 import uuid
+from collections import OrderedDict
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
-from . import netguard, policy, redactor as redaction, toss
-from .approvals import Approvals, fingerprint
+from . import netguard, policy, redactor as redaction, schema, toss
+from .approvals import Approvals, Binding, TooManyPending, fingerprint
 from .audit import Audit
 from .config import Settings
+from .control import KillSwitch, Paused
+from .limits import SpendLedger, charges_for
+from .notifier import Notice, Notifier, NotifyFailed
 from .policy import PolicyDenied
 from .redactor import FailClosedError, Redactor, Secret
 from .vault import Replayed, Token, Unusable, Vault, alias_pattern
@@ -27,10 +35,12 @@ from .vault import Replayed, Token, Unusable, Vault, alias_pattern
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
+_KEEP_SECONDS, _KEEP_ITEMS = 3600, 100
 _FORWARDED_AGENT_HEADERS = ("accept",)
 _SAFE_CONTENT_TYPE = re.compile(
     r"application/(?:json|problem\+json|x-www-form-urlencoded)|text/[a-z0-9.+\-]+"
 )
+_PLAIN_MEDIA = {"application/json", "application/problem+json", "text/plain", "text/html", "text/xml"}
 _KOREAN_CHARSETS = {"euc-kr", "cp949", "ms949", "ks_c_5601-1987"}
 
 
@@ -83,13 +93,20 @@ class _Context:
 class ProxyEngine:
     def __init__(
         self, settings: Settings, vault: Vault, approvals: Approvals, audit: Audit,
+        ledger: SpendLedger, switch: KillSwitch, notifier: Notifier | None = None,
         transport: httpx.BaseTransport | None = None,
     ):
         self._settings = settings
+        self._ledger = ledger
+        self._switch = switch
+        self._notifier = notifier
         self._vault = vault
         self._approvals = approvals
         self._audit = audit
         self._transport = transport
+        self._lock = threading.Lock()
+        self._waiting: OrderedDict[str, tuple[float, Any]] = OrderedDict()  # 승인을 기다리는 요청(토큰 상태)
+        self._results: OrderedDict[str, tuple[float, Any]] = OrderedDict()  # 승인 화면에서 실행한 결과(마스킹됨)
 
     # ---- 바깥 껍질: 어떤 예외도 고정된 응답으로만 바뀐다 ----
 
@@ -103,6 +120,8 @@ class ProxyEngine:
             return status, payload
         except BadRequest:
             return 400, {"error": "BAD_REQUEST", "request_id": request_id}
+        except Paused:
+            return self._blocked(ctx, 503, "PROXY_PAUSED", "PROXY_PAUSED")
         except PolicyDenied as e:
             return self._blocked(ctx, 403, "POLICY_DENIED", e.reason_code, count=True)
         except (Replayed, _ReplayBlocked):
@@ -120,7 +139,7 @@ class ProxyEngine:
         response = {"error": error, "request_id": ctx.fields["request_id"]}
         try:
             self._audit.log(
-                "call_blocked", [t.alias for t in ctx.found], reason_code=reason, **ctx.fields
+                "call_blocked", [t.alias for t in ctx.found], error=error, reason_code=reason, **ctx.fields
             )
             if count:
                 for t in self._vault.record_denial(ctx.found):
@@ -133,6 +152,8 @@ class ProxyEngine:
 
     def _run(self, raw: bytes, ctx: _Context) -> tuple[int, dict[str, Any]]:
         s = self._settings
+        if self._switch.paused:
+            raise Paused
         if len(raw) > s.max_request_bytes:
             raise BadRequest
         call = parse_envelope(raw, s.max_json_depth)
@@ -157,21 +178,17 @@ class ProxyEngine:
         if not found:
             raise PolicyDenied("NO_TOKEN_IN_REQUEST")
 
-        # 정책보다 먼저 만들어 둔다: 토큰이 도중에 폐기돼도 이 응답은 가릴 수 있다.
-        used = {t.alias for t in ctx.found}
-        secrets = sorted(self._vault.load_secrets(), key=lambda x: x.alias not in used)
-        red = redaction.build_redactor(secrets)
-
         try:
+            hosts = {h for t in ctx.found for h in t.policy["allowed_hosts"]}
             target = netguard.validate_target(
-                call.url, sorted({h for t in ctx.found for h in t.policy["allowed_hosts"]}),
+                call.url, sorted(h for h in hosts if netguard.domain_allowed(h, s.allowed_domains)),
                 s.allow_local_mock, s.mock_shop_url,
             )
         except netguard.SSRFBlocked as e:
             raise PolicyDenied(e.code) from None
         ctx.fields.update(
             host=f"{target.host}:{target.port}",
-            path=pattern.sub("[TOKEN]", red.sanitize_text(target.path)),
+            path=_audit_path(target.path, ctx.found),
         )
         ctx.fields["amount"], ctx.fields["currency"] = policy.read_amount(leaves, ctx.found)
         tokens = policy.check_tokens(found, known, target, method, explicit_port)
@@ -179,6 +196,7 @@ class ProxyEngine:
         if toss.is_toss(target):
             toss.check_call(target, method, s.toss_test_secret_key)
         mandate = policy.check_mandate(leaves, tokens)
+        charges = charges_for(s.spend_limits, target, leaves)
 
         token_headers = {k: v for k, v in headers.items() if pattern.search(v)}
         fp = fingerprint(
@@ -189,46 +207,123 @@ class ProxyEngine:
         # 승인보다 먼저 본다. 이미 실행한 요청에 승인을 새로 받아 되풀이하지 못하게 한다.
         if self._vault.was_executed(fp):
             raise _ReplayBlocked
+        self._ledger.preview(charges)
+        # 아래 단계는 지문 등록·횟수 차감과 한 트랜잭션이다. 하나라도 어긋나면 아무것도 쓰이지 않는다.
+        steps = [self._switch.check, lambda db: self._ledger.apply(db, charges)]
         approval_id = None
         if mandate.needs_approval:
+            binding = Binding(
+                method, f"{target.scheme}://{target.host}:{target.port}{target.path}",
+                mandate.amount, mandate.currency,
+                ",".join(sorted({f"{field}={alias}" for alias, field in found})),
+                tuple(t.id for t in tokens), fp,
+            )
             approval = self._approvals.get_by_fingerprint(fp)
-            if approval is None or approval["status"] == "pending":
-                return self._pending(ctx, approval, fp, tokens, found, target, red)
-            approval_id = ctx.fields["approval_id"] = approval["id"]
-            if not self._approvals.consume(approval_id):
+            # 위에서 확인한 뒤 같은 요청이 승인을 소비했을 수 있다. 실행된 요청에 새 승인을 만들지 않는다.
+            if approval is None and self._vault.was_executed(fp):
                 raise _ReplayBlocked
+            # 금액 한도가 걸린 토큰이면, 승인받은 내용과 다른 요청은 한도 안이어도 거부한다.
+            # 한도가 없는 토큰은 예전처럼 새 승인을 요청한다. 어느 쪽도 앞의 승인으로는 나가지 않는다.
+            limited = bool(charges) or any(t.policy["max_amount"] is not None for t in tokens)
+            if approval is None and limited and self._approvals.approved_for_other_content(binding):
+                raise PolicyDenied("APPROVAL_DIGEST_MISMATCH")
+            if approval is None or approval["status"] == "pending":
+                return self._pending(ctx, approval, binding, tokens, found, target, raw)
+            approval_id = ctx.fields["approval_id"] = approval["id"]
+
+            def consume(db: sqlite3.Connection) -> None:
+                if not self._approvals.consume(db, approval_id, binding):
+                    raise _ReplayBlocked
+
+            steps.append(consume)
         try:
-            key = self._vault.begin_execution(fp, tokens, approval_id)
+            key = self._vault.begin_execution(fp, tokens, approval_id, steps)
         except Unusable:
             raise PolicyDenied("TOKEN_INACTIVE") from None
+        ctx.fields["substitutions"] = len(found)
 
+        # 여기서야 푼다. 이 요청에 나온 토큰만 풀고, 가리는 데 쓸 redactor 말고는 바로 버린다.
+        secrets = self._vault.reveal([t.alias for t in tokens])
+        red = redaction.build_redactor(secrets)
         response = self._send(
             target, method, call.body, query, token_headers, headers, key, secrets, pattern, known
         )
-        return self._receive(response, target, red, used, ctx)
+        del secrets
+        return self._receive(response, target, red, tokens, ctx)
 
-    def _pending(self, ctx, approval, fp, tokens, found, target, red) -> tuple[int, dict[str, Any]]:
+    def _pending(self, ctx, approval, binding, tokens, found, target, raw) -> tuple[int, dict[str, Any]]:
         if approval is None:
             by_alias = {t.alias: t for t in tokens}
-            summary = red.sanitize_json({
+            path = redaction.mask_shapes(target.path)
+            summary = {
                 "method": ctx.fields["method"],
-                "url": f"{target.scheme}://{target.host}:{target.port}{target.path}",
-                "host": ctx.fields["host"], "path": target.path,
+                "url": f"{target.scheme}://{target.host}:{target.port}{path}",
+                "host": ctx.fields["host"], "path": path,
                 "amount": ctx.fields["amount"], "currency": ctx.fields["currency"],
                 "fields": [
                     {"field": f, "alias": a, "type": by_alias[a].type, "hints": by_alias[a].hints}
                     for a, f in dict.fromkeys(found)
                 ],
                 "aliases": list(by_alias), "request_id": ctx.fields["request_id"],
-            })
-            approval = self._approvals.request(fp, [t.id for t in tokens], summary)
+            }
+            try:
+                approval = self._approvals.request(binding, summary)
+            except TooManyPending:
+                raise PolicyDenied("TOO_MANY_PENDING") from None
             self._audit.log(
                 "approval_requested", list(by_alias), **{**ctx.fields, "approval_id": approval["id"]}
             )
+            self._notify(ctx, approval)
+        self._remember(self._waiting, approval["id"], raw)
         return 202, {
             "status": "pending_approval", "approval_id": approval["id"],
             "expires_at": approval["expires_at"], "request_id": ctx.fields["request_id"],
         }
+
+    # ---- 승인 화면에서 바로 실행 ----
+
+    def _remember(self, store: OrderedDict[str, tuple[float, Any]], approval_id: str, value: Any) -> None:
+        """메모리에만, 정해진 개수와 시간만큼 둔다. 프록시를 끄면 사라진다."""
+        with self._lock:
+            now = time.monotonic()
+            for key in [k for k, (until, _) in store.items() if until < now]:
+                del store[key]
+            store[approval_id] = (now + _KEEP_SECONDS, value)
+            while len(store) > _KEEP_ITEMS:
+                store.popitem(last=False)
+
+    def run_approved(self, approval_id: str) -> tuple[int, dict[str, Any]] | None:
+        """승인된 요청을 보관해 둔 그대로 실행한다. 정책·한도·요청 지문을 처음부터 다시 검사한다."""
+        with self._lock:
+            kept = self._waiting.pop(approval_id, None)
+        if kept is None or self._approvals.state(approval_id) != "approved":
+            return None
+        status, payload = self.call(kept[1])
+        self._remember(self._results, approval_id, {"http_status": status, **payload})
+        return status, payload
+
+    def forget(self, approval_id: str) -> None:
+        with self._lock:
+            self._waiting.pop(approval_id, None)
+
+    def result(self, approval_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            until, value = self._results.get(approval_id, (0.0, None))
+        return value if until > time.monotonic() else None
+
+    def _notify(self, ctx, approval) -> None:
+        """알림이 실패해도 승인 대기는 그대로다. 자동으로 승인하거나 실행하지 않는다."""
+        if self._notifier is None:
+            return
+        notice = Notice(
+            approval["id"], ctx.fields["host"], ctx.fields["amount"], ctx.fields["currency"], approval["expires_at"],
+        )
+        try:
+            self._notifier.send(notice)
+            event = "notify_sent"
+        except NotifyFailed:
+            event = "notify_failed"
+        self._audit.log(event, request_id=ctx.fields["request_id"], approval_id=approval["id"])
 
     def _send(
         self, target, method, body, query, token_headers, headers, key, secrets: list[Secret],
@@ -259,7 +354,7 @@ class ProxyEngine:
         final = [target.path, unquote(target.path), real_body or ""]
         final += [x for pair in real_query for x in pair]
         final += [v for k, v in out_headers.items() if k != "idempotency-key"]
-        assert_no_alias(final, pattern, values)
+        assert_no_alias(final, pattern, known)
         if toss.is_toss(target):
             out_headers["authorization"] = toss.authorization(self._settings.toss_test_secret_key)
 
@@ -305,8 +400,10 @@ class ProxyEngine:
         return httpx.Response(response.status_code, headers=headers, content=bytes(content))
 
     def _receive(
-        self, response: httpx.Response, target: netguard.ValidatedTarget, red: Redactor, used: set[str], ctx: _Context
+        self, response: httpx.Response, target: netguard.ValidatedTarget, red: Redactor, tokens: list[Token],
+        ctx: _Context,
     ) -> tuple[int, dict[str, Any]]:
+        used, strict = {t.alias for t in tokens}, self._settings.strict_response_schema
         # 여기서 막혀도 상점은 이미 요청을 받았다. 관리자가 알 수 있게 상태 코드를 남긴다.
         ctx.fields["status_code"] = response.status_code
         content_type = response.headers.get("content-type", "text/plain")
@@ -316,6 +413,7 @@ class ProxyEngine:
         if not red.covers(used):
             raise FailClosedError("REDACTION_UNAVAILABLE")
 
+        red.start_clock()
         text = _decode(response.content, content_type)
         try:
             parsed = json.loads(text, parse_constant=str)
@@ -324,7 +422,14 @@ class ProxyEngine:
         if toss.is_toss(target):
             parsed = toss.clean_response(parsed, text, self._settings.toss_test_secret_key)
         body = red.sanitize_json(parsed)
+        # 토큰마다 정책이 다르면 모두가 허용한 필드만 보여 준다.
+        allowed = set.intersection(*(set(t.policy.get("response_fields", ())) for t in tokens))
+        if toss.is_toss(target):
+            allowed |= set(toss.RESPONSE_FIELDS)
+        body = schema.filter_response(body, allowed, strict, red, red.aliases)
         headers = red.sanitize_headers(response.headers)
+        if strict:
+            headers = {"content-type": media if media in _PLAIN_MEDIA else "text/plain"}
         red.assert_no_leak(
             json.dumps(redaction.scannable(body), ensure_ascii=False) + "\n" + "\n".join(headers.values())
         )
@@ -341,12 +446,19 @@ class _ReplayBlocked(Exception):
     pass
 
 
-def assert_no_alias(final: list[str], pattern: re.Pattern[str], values: dict[str, str]) -> None:
+def _audit_path(path: str, tokens: list[Token]) -> str:
+    """에이전트가 적은 경로에는 무엇이든 들 수 있으므로, 관리자가 정책에 적은 경로만 남긴다."""
+    listed = {p for t in tokens for p in t.policy["allowed_path_prefixes"] if policy.path_allowed(path, [p])}
+    best = max(listed, key=len, default="[unlisted]")
+    return best if re.fullmatch(r"/\S{0,300}", best) else "[unlisted]"
+
+
+def assert_no_alias(final: list[str], pattern: re.Pattern[str], aliases: Iterable[str]) -> None:
     """Egress canary: 치환되지 않은 토큰이 하나라도 나가려 하면 막는다.
 
     하이픈을 뺀 FPT(01000004821)처럼 정책 검사가 토큰으로 보지 못한 변형도 찾는다.
     """
-    flexible = "|".join(redaction.flexible_pattern(alias) for alias in values)
+    flexible = "|".join(redaction.flexible_pattern(alias) for alias in aliases)
     loose = re.compile(flexible or r"(?!)", re.IGNORECASE)
     for text in final:
         if pattern.search(text) or loose.search(redaction.fold(text)):

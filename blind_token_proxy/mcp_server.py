@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sys
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -42,11 +43,18 @@ def proxy_call(
 ) -> dict[str, Any]:
     """외부 API 를 부른다. 주소·전화·계좌·카드·이름·이메일 자리에는 alias 를 넣으면 프록시가 실제 값으로 바꾼다.
 
-    status 가 pending_approval 이면 사람이 승인한 뒤 똑같은 요청을 다시 보낸다.
+    status 가 pending_approval 이면 사람이 승인할 때까지 기다린다. 그 뒤 approval_status 를 부르고,
+    result 가 비어 있고 status 가 approved 이면 똑같은 요청을 다시 보낸다.
     """
     return _request(
         "POST", "/agent/call", {"method": method, "url": url, "json": json_body, "query": query or {}}
     )
+
+
+@mcp.tool()
+def approval_status(approval_id: str) -> dict[str, Any]:
+    """승인 대기 상태를 본다. 사람이 승인 화면에서 바로 실행했으면 result 에 그 응답이 들어 있다. 승인할 수는 없다."""
+    return _request("GET", f"/agent/approvals/{quote(approval_id, safe='')}")
 
 
 if __name__ == "__main__":

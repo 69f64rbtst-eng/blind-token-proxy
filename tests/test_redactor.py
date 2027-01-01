@@ -1,5 +1,8 @@
 import base64
+import gzip
+import hashlib
 import json
+import random
 import time
 import unicodedata
 from urllib.parse import quote, quote_plus
@@ -7,7 +10,9 @@ from urllib.parse import quote, quote_plus
 import pytest
 from conftest import ACCOUNT, ADDRESS, ALTERNATE, CARD, PHONE, POSTCODE, assert_clean
 
+from blind_token_proxy import redactor as redactor_module
 from blind_token_proxy.redactor import FailClosedError, Redactor, Secret
+from blind_token_proxy.schema import filter_response
 
 A, P, C, K = "tok_addr_aaaaaaaaaaaa", "010-0000-1234", "tok_acct_cccccccccccc", "9999-9900-0000-0004"
 DIGITS = "01023456789"
@@ -156,3 +161,138 @@ def test_not_slow_on_hostile_input(red):
     started = time.perf_counter()
     red.sanitize_text("0" + " " * 200_000 + "8 2" + "-" * 200_000 + "1" * 200_000)
     assert time.perf_counter() - started < 5
+
+
+# ---- v0.2: 실측에서 통과했던 우회 15종 ----
+
+_DUMMY = {"addr": "경상북도 시험시 가나다대로 9999, 901동 9901호 (우 70707)", "phone": "010-1999-8765",
+          "acct": "999-000111-22233"}
+
+
+@pytest.fixture
+def dummy():
+    return Redactor([Secret("TOK_A", "addr", _DUMMY["addr"]), Secret("TOK_P", "phone", _DUMMY["phone"]),
+                     Secret("TOK_C", "acct", _DUMMY["acct"]),
+                     Secret("TOK_N", "name", "홍길동"), Secret("TOK_E", "email", "hong.gildong@example.com")])
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+BYPASSES = {
+    "역순": ("5678-9991-010", "TOK_P"),
+    "태그": ("010<b>1999</b>8765", "TOK_P"),
+    "주석": ("010<!-- x -->1999<br>8765", "TOK_P"),
+    "글자 구분자": ("010x1999x8765", "TOK_P"),
+    "한글 숫자": ("공일공 일구구구 팔칠육오", "TOK_P"),
+    "영어 숫자": ("zero one zero one nine nine nine eight seven six five", "TOK_P"),
+    "닮은 글자": ("O1O-l999-8765", "TOK_P"),
+    "글자 치환": ("ABA-BJJJ-IHGF", "TOK_P"),
+    "시군구": ("배송지는 시험시 입니다", "TOK_A"),
+    "뒤 8자리": ("19998765", "TOK_P"),
+    "끝 4자리": ("전화 끝자리 8765", "TOK_P"),
+    "계좌 일부": ("000111-22233", "TOK_C"),
+    "base64(UTF-16)": (_b64(_DUMMY["addr"].encode("utf-16")), "TOK_A"),
+    "base64(gzip)": (_b64(gzip.compress(_DUMMY["addr"].encode())), "TOK_A"),
+    "base64(gzip(gzip))": (_b64(gzip.compress(gzip.compress(_DUMMY["phone"].encode()))), "TOK_P"),
+    "base32": (base64.b32encode(_DUMMY["phone"].encode()).decode(), "TOK_P"),
+    "건물번호": ("건물번호 9999", "TOK_A"),
+    "로마자 주소": ("Ganada-daero 9999", "TOK_A"),
+    "로마자 이름": ("Hong Gildong", "TOK_N"),
+    "가운데 가린 이름": ("홍*동 고객님", "TOK_N"),
+    "이메일 글자 치환": ("h0ng.gi1dong@examp1e.com", "TOK_E"),
+}
+
+
+@pytest.mark.parametrize("name", BYPASSES)
+def test_known_bypasses_masked(dummy, name):
+    text, alias = BYPASSES[name]
+    out = dummy.sanitize_text(text)
+    assert alias in out, out
+    for piece in ("8765", "1999", "9999", "22233", "시험시"):
+        assert piece not in out
+
+
+def test_split_across_adjacent_fields(dummy):
+    out = dummy.sanitize_json({"p": ["010", "1999", "8765"], "a": {"x": "010-19", "y": "99-8765"}, "n": 7})
+    assert out == {"p": ["TOK_P"] * 3, "a": {"x": "TOK_P", "y": "TOK_P"}, "n": 7}
+
+
+def test_address_split_across_fields(dummy):
+    out = dummy.sanitize_json({"sido": "경상북도", "road": "가나다대로", "no": "9999"})
+    assert "가나다" not in str(out) and "9999" not in str(out)
+
+
+def test_zip_bomb_is_stopped(dummy):
+    bomb = _b64(gzip.compress(b"0" * 50_000_000))
+    with pytest.raises(FailClosedError) as e:
+        dummy.sanitize_text(bomb)
+    assert e.value.code == "DECOMPRESSION_LIMIT"
+
+
+def test_scan_time_limit(dummy, monkeypatch):
+    monkeypatch.setattr(redactor_module, "MAX_SCAN_SECONDS", 0.0)
+    dummy.start_clock()
+    with pytest.raises(FailClosedError) as e:
+        dummy.sanitize_text("가" * 200_000 + "x" * 200_000)
+        dummy.sanitize_text("다시")
+    assert e.value.code == "SCAN_LIMIT"
+
+
+def test_ordinary_response_untouched(dummy):
+    """금액·주문번호·시각·UUID·보통 문장은 그대로여야 한다."""
+    body = {
+        "order_id": "ORD-20261230-00018765", "amount": 45000, "total": "1,234,500원", "count": 8765,
+        "orderNo": "8765", "uuid": "3f2504e0-4f89-41d3-9a0c-0305e82c3301", "at": "2026-12-30T12:34:56.789+09:00",
+        "tracking": "512345678901", "sku": "GAMGYUL-5KG-9999", "price": 9999, "ratio": 0.1999,
+        "message": "주문이 완료되었습니다. 내일 도착 예정입니다. 시험 삼아 이틀 일찍 보냅니다.",
+        "url": "https://shop.example/orders/18765?page=2", "html": "<p>감사합니다 <b>고객님</b></p>",
+        "hash": hashlib.sha256(b"order").hexdigest(), "tags": ["공구", "이사", "구이", "육포"],
+        "blob": _b64(b"ordinary payload, nothing private here"), "items": [{"id": i, "qty": 1} for i in range(50)],
+    }
+    assert dummy.sanitize_json(body) == body
+    dummy.assert_no_leak(json.dumps(body, ensure_ascii=False))
+
+
+def test_random_order_numbers_untouched(dummy):
+    rng = random.Random(7)
+    numbers = [f"{rng.randrange(10 ** 12):012d}" for _ in range(3000)]
+    changed = [n for n in numbers if dummy.sanitize_text(n) != n]
+    assert changed == []
+
+
+# ---- v0.2: 응답 필드 허용 목록(1계층) ----
+
+
+def test_strict_schema_hides_everything_not_listed(dummy):
+    body = {"status": "ok", "amount": 100, "memo": "자유 문장", "customer": {"vip": True, "note": "x"},
+            "items": [{"id": 1, "memo": "비밀"}], "이름 010-1111-2222": "x", "none": None}
+    out = filter_response(body, ["items[].id"], True, dummy, dummy.aliases)
+    assert out == {"status": "ok", "amount": 100, "memo": "[REDACTED]", "customer": "[REDACTED]",
+                   "items": [{"id": 1, "memo": "[REDACTED]"}], "[REDACTED]": "[REDACTED]", "none": None}
+
+
+def test_strict_schema_catches_what_patterns_cannot(dummy):
+    """뜻을 풀어 쓴 글은 2계층이 못 잡는다. 허용하지 않은 필드라면 1계층이 막는다."""
+    riddle = "공 다음 하나, 다시 공. 그다음은 이천에서 하나 모자란 수"
+    assert dummy.sanitize_text(riddle) == riddle
+    assert filter_response({"hint": riddle}, [], True, dummy, dummy.aliases) == {"hint": "[REDACTED]"}
+
+
+def test_strict_schema_text_body(dummy):
+    assert filter_response("아무 글", [], True, dummy, dummy.aliases) == "[REDACTED]"
+    assert filter_response("아무 글", ["$text"], True, dummy, dummy.aliases) == "아무 글"
+
+
+def test_loose_schema_redacts_sensitive_names_and_shapes(dummy):
+    body = {"receiver_phone": "없음", "buyerName": "임꺽정", "memo": "연락처 010-3333-4444", "email": "TOK_E",
+            "status": "ok", "account_type": "일반"}
+    assert filter_response(body, [], False, dummy, dummy.aliases) == {
+        "receiver_phone": "[REDACTED]", "buyerName": "[REDACTED]", "memo": "연락처 [REDACTED]", "email": "TOK_E",
+        "status": "ok", "account_type": "일반"}
+
+
+def test_unused_token_shape_masked_even_in_allowed_field(dummy):
+    out = filter_response({"message": "다른 고객 010-5555-6666"}, ["message"], True, dummy, dummy.aliases)
+    assert out == {"message": "다른 고객 [REDACTED]"}

@@ -1,12 +1,78 @@
 # blind-token-proxy
 
+AI 에이전트에게 개인정보 원문 대신 토큰을 주고, 사람이 승인한 요청에만 진짜 값을 넣어 보내는 로컬 프록시.
+*A local proxy that gives AI agents opaque tokens instead of raw personal data, and injects real values only into requests a human approved.*
+
+```bash
+pip install -e ".[keyring,backup,mcp]"     # 설치 / install
+btp init --domain api.example.com          # .env 와 마스터 키 만들기 / create .env and the master key in the OS keychain
+btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000, approval page 127.0.0.1:8002
+```
+
+`--domain` 에는 쓸 API 의 도메인을 적는다. 점검은 `btp doctor`. 바로 구경만 하려면 `python -m blind_token_proxy.demo`. 설정 예제는 [examples/](examples/README.md).
+
+**[위협 모델과 남는 위험](docs/THREAT_MODEL.md) · [보안 제보](SECURITY.md)**
+
 ![Toss API Log vs Claude Desktop MCP](docs/toss-proof.png)
 
-> **AI 에이전트용 양방향 토큰화 프록시 — Zero-PII Proxy**
-> 에이전트는 토큰만 보고, 주소·전화·계좌(·카드·이름·이메일)의 원문은 프록시 경계 밖으로 나가지 않는다.
+## 누가 쓰면 맞고, 누가 쓰면 안 맞는가
 
-**v2 구현 완료 (2026-12-29) · Python 3.11+ · 로컬 단일 사용자 레퍼런스 구현**
-**실전 검증: Claude Desktop(Windows MSIX) stdio MCP × 토스페이먼츠 테스트 API (`POST /v1/virtual-accounts`) — HTTP 200 · `pytest` 263 passed**
+| 맞는 경우 | 안 맞는 경우 |
+|---|---|
+| 내 PC 의 에이전트에게 주문·예약·배송 접수를 맡기되 주소·전화는 주고 싶지 않은 개인·개발자 | 여러 사용자·회사가 함께 쓰는 서비스(멀티테넌시가 없다) |
+| JSON 을 받는 REST API 를 부르는 경우 | 폼 인코딩이나 별도 API 키 헤더가 필요한 API(실제 Stripe 등), 브라우저 자동화 |
+| 결제마다 사람이 한 번 눌러 확인할 수 있는 경우 | 사람 확인 없이 큰 금액을 자동 결제하려는 경우 |
+| 에이전트를 다른 OS 계정이나 컨테이너에서 돌릴 수 있는 경우 | 에이전트가 같은 계정의 파일·터미널을 마음대로 쓰는 경우(키와 DB 를 직접 읽을 수 있다) |
+| 원리를 읽고 고쳐 쓸 사람 | PCI DSS 인증이나 외부 보안 감사를 받은 제품이 필요한 경우(둘 다 받지 않았다) |
+
+## v0.2.0 에서 바뀐 것
+
+- **응답 2계층 방어**: 운영 모드에서는 정책의 `response_fields` 에 적은 필드만 에이전트에게 보인다. 그 위에서, 실측한 마스킹 우회 15종을 가린다.
+- **금고**: 기록마다 AES-256-GCM 키, 요청에 쓰는 토큰만 전송 직전에 복호화, CVC·OTP·비밀번호 필드 거부.
+- **키**: `env`(시험용)·`os_keyring`·`vault_http`. `btp key rotate`, `btp key split`/`recover`(Shamir, SLIP-39).
+- **승인**: 승인 비밀을 따로 둔다. 승인 화면에서 한 번 누르면 승인과 실행이 끝난다. 승인 뒤 금액을 한도 안에서 바꿔도 403.
+- **한도**: 수신처·경로별 건당·하루·한 달. 허용 도메인 목록.
+- **운영**: `btp pause`/`resume`/`revoke`/`doctor`, `/readyz`, JSON 로그, 웹훅·Slack 알림, 해시 체인 감사 기록과 `btp report`.
+- **운영 모드**(`BTP_ENV=prod`): 평문 키·예시 비밀값·빈 허용 도메인이면 켜지지 않는다.
+
+**v2(0.1)에서 올릴 때**: DB 는 그대로 읽는다(먼저 사본을 떠 두세요). 승인에는 이제 `APPROVER_TOKEN` 이 필요하다. 없으면 승인 요청이 모두 403 이다. 새로 만드는 값은 `btp gen-env` 가 화면에 보여 준다.
+
+## 승인하는 법
+
+에이전트 요청이 `202 pending_approval` 로 멈추면 둘 중 하나로 승인한다.
+
+1. **승인 화면** `http://127.0.0.1:8002/` : 승인 비밀로 들어가 금액·보내는 곳·만료 시각을 보고 **[결제 승인]**. 그 자리에서 실행되고, 에이전트는 MCP `approval_status` 로 가려진 결과를 받는다.
+2. **명령** `btp approve <승인 번호>` : 승인만 한다. 에이전트가 같은 요청을 다시 보내면 한 번 실행된다.
+
+`WEBHOOK_URL` 을 정하면 승인 번호·수신처·금액·통화·만료 시각만 알림으로 보낸다. 링크나 주문 내용은 넣지 않으며, 알림이 실패해도 승인되지 않는다.
+
+## 마스터 키 백업
+
+```bash
+btp key split --threshold 2 --shares 3      # 조각을 터미널에 하나씩 보여 준다. 종이에 옮겨 적는다
+btp key recover --kid k1 --check            # 제대로 적었는지 확인(저장하지 않음)
+```
+
+> **조각들을 같은 PC·폴더·클라우드 계정에 함께 두면 보호 효과가 사라집니다. 서로 다른 오프라인 장소나 기기에 하나씩 따로 보관하세요.**
+> 키를 회전하면 전에 만든 조각은 새 키를 되살리지 못합니다. 다시 나누세요.
+
+## 감사 리포트
+
+```bash
+btp report --from 2026-12-01 --to 2026-12-31 --format md --out report.md   # json·csv 도 가능
+```
+
+체인이 끊겼거나 원문이 의심되는 기록이 있으면 종료 코드가 1 이다. 체인 끝 값(head)을 다른 곳에 적어 두고 `--anchor` 로 비교해야 끝을 잘라 낸 것까지 안다.
+
+## Docker (리눅스)
+
+```bash
+docker build -t blind-token-proxy:0.2.0 .
+docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.2.0
+```
+
+컨테이너 안에서도 `127.0.0.1` 에만 열리므로 `-p` 로는 닿지 않는다. 키는 `KEY_PROVIDER=vault_http` 로 받는다. 환경변수는 `docker inspect` 에 보이므로, 비밀값은 파일로 붙이고 `ADMIN_TOKEN_FILE`·`AGENT_TOKEN_FILE`·`APPROVER_TOKEN_FILE`·`AUDIT_HMAC_SALT_FILE`·`VAULT_TOKEN_FILE` 을 쓰는 편이 낫다.
 
 ---
 
@@ -43,7 +109,7 @@ AI 에이전트가 사용자를 대신해 **예약·주문·결제**를 하려�
 7. **주입**: 허용된 필드에서만 토큰을 원문으로 치환한다. 치환 뒤 요청 전체에서 치환되지 않은 토큰이 남아 있으면 **egress canary**가 403으로 끊는다.
 8. **전송**: 검증한 IP로 고정 접속한다(Host·SNI 유지). 3xx는 따라가지 않고 502로 끊는다.
 9. **응답 마스킹**: 원문과 그 변형(인코딩·조각·Base64 포함)을 다시 토큰으로 가리고, 결과를 다시 스캔(`assert_no_leak`)해서 하나라도 남으면 **502로 본문을 숨긴다**.
-10. 에이전트 응답, 예외 메시지, 서버 로그, 감사 로그, SQLite 파일 바이트 어디에도 원문이 남지 않는다.
+10. 예외 메시지·서버 로그·감사 로그에는 원문을 쓰지 않고, SQLite 에는 암호문만 둔다(시험이 DB 파일 바이트까지 훑는다).
 
 ---
 
@@ -104,7 +170,7 @@ AI 에이전트가 사용자를 대신해 **예약·주문·결제**를 하려�
 
 ### 금고와 키 관리 — `crypto.py`, `vault.py`
 
-- 마스터 키링(`VAULT_MASTER_KEYS` JSON `{kid: fernet_key}` + `VAULT_ACTIVE_KID`)으로 **토큰별 DEK**를 봉투 암호화한다. `kid`를 바꾸면 신규 토큰이 새 키를 쓰고, 기존 토큰은 자기 `kid`로 계속 복호화한다(**키 회전**).
+- 마스터 키링(`{kid: fernet_key}` + 사용 중인 kid)으로 **토큰별 DEK**(AES-256-GCM)를 감싼다. `btp key rotate` 는 새 키로 모든 DEK 를 한 트랜잭션에서 다시 감싼다. 키를 둘 곳은 `KEY_PROVIDER` 로 고른다.
 - 폐기(`DELETE /admin/tokens/{id}`)와 만료 파기(`POST /admin/purge`, `purge_expired`)는 `ciphertext`·`alternates_enc`·`wrapped_dek`을 모두 NULL로 만든다(**암호 파쇄**).
 - 복호화 실패·키 누락은 `FailClosedError` → 502. DB 파일은 `0600`.
 
@@ -119,8 +185,9 @@ AI 에이전트가 사용자를 대신해 **예약·주문·결제**를 하려�
 ### 승인 게이트·리플레이 — `approvals.py`
 
 - `require_human_approval: true`이거나 `approval_threshold`를 넘으면 **업스트림을 호출하지 않고** `202 {"status":"pending_approval","approval_id":"apr_…","expires_at":…}`로 멈춘다.
-- 승인은 `ADMIN_TOKEN` 전용 `POST /admin/approvals/{id}/approve`(또는 `/deny`)뿐이다. 에이전트 토큰으로는 401.
+- 승인은 승인 화면, `btp approve`, `POST /admin/approvals/{id}/approve`(또는 `/deny`) 셋이다. API 는 `ADMIN_TOKEN` 과 `X-Approver-Token` 이 모두 있어야 하며, 승인 비밀이 없으면 403, 에이전트 토큰으로는 401.
 - 승인은 **요청 지문**(메서드·스킴·호스트·포트·경로·쿼리·본문·토큰 id의 SHA-256, 토큰화된 요청 기준)에 묶여 있고 **1회성**이다. 승인 후 같은 지문으로 다시 보내면 `consume()` 후 실행, 이미 소비됐으면 `409 REPLAY_BLOCKED`.
+- 금액 한도(`max_amount` 또는 `SPEND_LIMITS`)가 걸린 요청은, 같은 곳으로 승인받고 아직 쓰지 않은 요청이 있을 때 내용이 다르면 403(`APPROVAL_DIGEST_MISMATCH`)이다. 한도가 없는 토큰은 새 승인(202)을 요청한다. 어느 쪽도 앞의 승인으로는 나가지 않는다.
 - 실행 지문 레지스트리(`executions`)로 승인 없는 요청도 같은 지문을 두 번 실행할 수 없다. 업스트림에는 `Idempotency-Key`(uuid4)를 붙인다.
 - 승인 요약(`summary`)에는 원문이 없다(메서드·URL·금액·통화·필드·alias·힌트만).
 
@@ -151,17 +218,17 @@ AI 에이전트가 사용자를 대신해 **예약·주문·결제**를 하려�
 - 마스킹 결과를 `assert_no_leak`(NFC·NFKD·percent-decode·Base64 디코드 재검색)로 다시 스캔한다. 하나라도 남으면 `FailClosedError` → 502로 본문을 숨긴다.
 - 응답 Content-Type은 JSON 계열·`text/*`·`application/x-www-form-urlencoded`만 허용. 그 밖(이미지·octet-stream 등)은 502. 응답 헤더는 `content-type`, `content-language`만 남기고 나머지(`Set-Cookie`, `X-*`, `Location`)는 버린다.
 - 응답 최대 2 MiB, 연결 5초·전체 15초. 초과·타임아웃·업스트림 오류는 모두 502 고정 문구.
-- 에이전트에게 보이는 오류 코드는 `400 BAD_REQUEST`, `403 POLICY_DENIED`, `409 REPLAY_BLOCKED`, `502 PROXY_FAIL_CLOSED`와 `202 pending_approval`뿐이다.
+- 에이전트에게 보이는 오류 코드는 `400 BAD_REQUEST`, `403 POLICY_DENIED`, `409 REPLAY_BLOCKED`, `502 PROXY_FAIL_CLOSED`, `503 PROXY_PAUSED`와 `202 pending_approval`뿐이다.
 
 ### 감사 로그 — `audit.py`
 
 - 이벤트: `token_issued`, `token_revoked`, `token_purged`, `token_frozen`, `call_blocked`, `approval_requested`, `approval_approved`, `approval_denied`, `call_executed`.
-- 토큰은 alias 대신 HMAC 지문(`token_fp = HMAC(salt, alias)[:16]`). 본문·alias·원문·쿼리 값은 저장하지 않는다. `path`는 쿼리를 뺀 경로만.
+- 토큰은 alias 대신 HMAC 지문(`token_fp = HMAC(salt, alias)[:16]`). 본문·alias·원문·쿼리 값은 저장하지 않는다. `path`는 정책에 적힌 경로만(에이전트가 적은 경로는 `[unlisted]`). 기록마다 앞 기록의 SHA-256 을 잇는다.
 - `httpx` 로거는 WARNING으로 올려 치환된 쿼리가 로그에 찍히지 않게 한다.
 
 ### 서버 API — `server.py`
 
-인증은 `Authorization: Bearer` 상수시간 비교. `/admin/*`는 `ADMIN_TOKEN`, `/agent/*`는 `AGENT_TOKEN`(둘 다 필수). `/healthz`는 무인증.
+인증은 `Authorization: Bearer` 상수시간 비교. `/admin/*`는 `ADMIN_TOKEN`, `/agent/*`는 `AGENT_TOKEN`(둘 다 필수). `/healthz`·`/readyz`는 무인증.
 
 | 메서드 | 경로 | 인증 | 하는 일 |
 |---|---|---|---|
@@ -170,11 +237,15 @@ AI 에이전트가 사용자를 대신해 **예약·주문·결제**를 하려�
 | DELETE | `/admin/tokens/{id_or_alias}` | ADMIN | 폐기 + 암호 파쇄 |
 | GET | `/admin/audit?limit=200` | ADMIN | 감사 로그 |
 | GET | `/admin/approvals?status=pending` | ADMIN | 승인 대기 목록 |
-| POST | `/admin/approvals/{id}/approve` | ADMIN | 승인 (pending·만료 전만) |
-| POST | `/admin/approvals/{id}/deny` | ADMIN | 거부 |
+| POST | `/admin/approvals/{id}/approve` | ADMIN + 승인 비밀 | 승인 (pending·만료 전만) |
+| POST | `/admin/approvals/{id}/deny` | ADMIN + 승인 비밀 | 거부 |
+| POST | `/admin/pause` | ADMIN | 전체 아웃바운드 정지(`503 PROXY_PAUSED`) |
+| POST | `/admin/resume` | ADMIN + 승인 비밀 | 정지 해제 |
+| GET | `/admin/status` | ADMIN | 정지 여부, 감사 체인 검사 |
 | POST | `/admin/purge` | ADMIN | 만료 토큰 암호 파쇄 |
 | GET | `/agent/tokens` | AGENT | 활성 토큰 alias + 힌트 |
 | POST | `/agent/call` | AGENT | 승인·리플레이·주입·마스킹 파이프라인 |
+| GET | `/agent/approvals/{id}` | AGENT | 승인 상태와 가려진 실행 결과(승인은 불가) |
 
 토큰 수정 라우트(PUT/PATCH)는 없다.
 
@@ -182,7 +253,7 @@ AI 에이전트가 사용자를 대신해 **예약·주문·결제**를 하려�
 
 - `mock_shop.py`(기본 `127.0.0.1:8001`): `POST /shipping-quote`(힌트만으로 배송비), `POST /orders`(주문 저장 후 악성·변형 에코 — 헤더 에코, 원문 메시지, compact 전화, `+82`, URL 인코딩·이중 인코딩, HTML 엔티티, `\uXXXX`, Base64, NFD, 전각, 제로폭, 주소 조각, 중첩 JSON, 원문을 키로), `/orders/redirect`(302), `/orders/error`(500), `/orders/unsupported`, `/orders/html`. 원문을 그대로 SQLite에 저장해 프록시가 진짜 값을 전달했음을 증명한다.
 - `demo.py`(`python -m blind_token_proxy.demo`): 임시 키·임시 DB로 두 서버를 띄워 7단계를 돌리고, 마지막에 응답·감사·로그·DB 바이트에서 원문을 스캔해 `ZERO_LEAK_SCAN: PASS`를 출력한다.
-- `mcp_server.py`: stdio MCP 래퍼. 도구 2개(`list_token_hints`, `proxy_call`)만 노출하고 `/agent/*`만 부른다. 관리자 API·`ADMIN_TOKEN`은 노출하지 않는다.
+- `mcp_server.py`: stdio MCP 래퍼. 도구 3개(`list_token_hints`, `proxy_call`, `approval_status`)만 노출하고 `/agent/*`만 부른다. 관리자 API·`ADMIN_TOKEN`은 노출하지 않는다.
 - `scripts/start_toss_demo.py`: 토스페이먼츠 테스트 API용 시연 스크립트. 프록시(+가상 토큰 3종: 이름·전화번호·이메일, 한도 15,000원, 사람 승인 필요)를 띄우고, `config`로 Claude Desktop MCP 설정 JSON을 출력하고, `approve`로 대기 중 승인을 처리한다.
 
 ---
@@ -192,21 +263,36 @@ AI 에이전트가 사용자를 대신해 **예약·주문·결제**를 하려�
 ```
 blind-token-proxy/
 ├── blind_token_proxy/
-│   ├── config.py        # Settings·env 로드, gen-keys
+│   ├── cli.py           # btp 명령
+│   ├── doctor.py        # btp doctor
+│   ├── config.py        # Settings·운영 모드 강제 규칙
+│   ├── keys.py          # KeyProvider(env·os_keyring·vault_http)
+│   ├── backup.py        # Shamir 키 백업(SLIP-39)
 │   ├── crypto.py        # 키링, DEK 봉투 암호화, 키 회전
 │   ├── fpt.py           # FPT 생성·Luhn·예약 대역
 │   ├── vault.py         # 토큰 발급·조회·폐기·파기, 힌트, real_hash
 │   ├── policy.py        # 허용 목록·Mandate·거부 동결
-│   ├── redactor.py      # 변형 마스킹 엔진, assert_no_leak, FailClosedError
+│   ├── schema.py        # 응답 필드 허용 목록(1계층)
+│   ├── redactor.py      # 변형 마스킹(2계층), assert_no_leak
+│   ├── variants.py      # 역순·한글 숫자·로마자·압축 등 표기 풀기
 │   ├── netguard.py      # URL 검증, resolve-and-pin, SSRF 차단
-│   ├── approvals.py     # 승인 요청/승인/소비, 실행 지문
-│   ├── audit.py         # 원문 없는 감사 로그
+│   ├── approvals.py     # 승인 요청/승인/소비, request_digest
+│   ├── approval_ui.py   # 승인 화면(127.0.0.1:8002)
+│   ├── notifier.py      # 웹훅·Slack 알림
+│   ├── limits.py        # 수신처별 건당·하루·한 달 한도
+│   ├── control.py       # 비상 정지
+│   ├── audit.py         # 원문 없는 감사 로그, 해시 체인
+│   ├── report.py        # btp report
+│   ├── logs.py          # JSON 로그
 │   ├── proxy.py         # 호출 파이프라인
 │   ├── server.py        # FastAPI 앱 (create_app)
 │   ├── mock_shop.py     # 가짜 쇼핑몰 (8001)
 │   ├── mcp_server.py    # stdio MCP 래퍼 (선택)
 │   └── demo.py          # 7단계 시연 + zero-leak 스캔
+├── docs/THREAT_MODEL.md · SECURITY.md · examples/
+├── pyproject.toml · Dockerfile · .github/workflows/ci.yml
 ├── scripts/
+│   ├── export_audit_report.py  # btp report 와 같다
 │   └── start_toss_demo.py  # 토스페이먼츠 테스트 API 시연 (server·config·approve)
 ├── tests/
 │   ├── conftest.py
@@ -218,6 +304,7 @@ blind-token-proxy/
 │   ├── test_approval_mandate.py
 │   ├── test_failclosed.py
 │   ├── test_zero_leak.py
+│   ├── test_toss.py · test_keys.py · test_ops.py
 │   └── live_mcp_check.py   # 실제 stdio MCP 프로세스 연동 시험
 ├── requirements.txt
 ├── requirements-mcp.txt
@@ -239,14 +326,15 @@ blind-token-proxy/
 git clone https://github.com/69f64rbtst-eng/blind-token-proxy
 cd blind-token-proxy
 python -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
+pip install -e ".[dev]"
 
-python -m blind_token_proxy.config gen-keys   # Fernet 키(k1, k2)·AUDIT_HMAC_SALT 출력 → .env에 기록
 pytest -v                                      # 전체 테스트
 python -m blind_token_proxy.demo               # 7단계 시연 + ZERO_LEAK_SCAN: PASS
 ```
 
-### 검증 상태 (2026-12-29 실행)
+### 검증 상태 (v0.1, 2026-12-29 실행)
+
+아래는 v0.1 의 기록이다. v0.2.0 으로 실제 토스 API 를 다시 부르는 시험은 아직 하지 않았다.
 
 | 항목 | 결과 |
 |---|---|
@@ -317,7 +405,7 @@ Copy-Item .env.example .env      # 메모장에서 TOSS_TEST_SECRET_KEY= 에 테
 ### Windows 실측에서 잡은 것
 
 - **`mock_shop.py` `shop.db` close() 누락** — 데모가 끝난 뒤 임시 폴더를 지우는 시점에 상점 DB 연결이 열린 채로 남는 문제. 이제 서버 종료 시 연결을 닫는다(회귀 테스트 추가).
-- **`requirements-mcp.txt` 한글 주석 cp949 디코드 에러** — Windows PowerShell 기본 인코딩에서 설치·실행이 실패한다. `python -X utf8`로 실행해 우회한다.
+- **`requirements-mcp.txt` 한글 주석 cp949 디코드 에러** — Windows PowerShell 기본 인코딩에서 설치·실행이 실패한다. v0.2.0 에서 주석을 영문으로 바꿔 없앴다.
 - **최신 Windows MSIX Claude Desktop 설정 경로** — `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json`. (구버전 `%APPDATA%\Claude\claude_desktop_config.json`이 아니다.)
 - `scripts\start_toss_demo.py config`가 출력한 `AGENT_TOKEN`은 `.env`를 다시 만들면 바뀐다. 그때는 설정 JSON을 다시 붙여 넣고 Claude Desktop을 완전히 껐다 켠다.
 
@@ -329,12 +417,21 @@ Copy-Item .env.example .env      # 메모장에서 TOSS_TEST_SECRET_KEY= 에 테
 |---|---|---|
 | `ADMIN_TOKEN` | (필수) | 관리자 API Bearer. 16자 이상, 없으면 기동 실패 |
 | `AGENT_TOKEN` | (필수) | `/agent/*` Bearer. `ADMIN_TOKEN`과 달라야 한다 |
-| `VAULT_MASTER_KEYS` | (필수) | `{"k1":"<Fernet 키>"}` JSON 마스터 키링 |
-| `VAULT_ACTIVE_KID` | `k1` | 신규 토큰의 DEK을 감쌀 키 id (바꾸면 키 회전) |
+| `APPROVER_TOKEN` | (prod 필수) | 승인·정지 해제용 비밀. 다른 두 토큰과 달라야 한다. 없으면 아무도 승인할 수 없다 |
+| `BTP_ENV` | `dev` | `prod` 면 위험한 설정으로 기동하지 않는다 |
+| `KEY_PROVIDER` | `env` | `env`(시험용)·`os_keyring`·`vault_http`. `aws_kms` 는 미구현이라 거부 |
+| `VAULT_MASTER_KEYS` / `VAULT_ACTIVE_KID` | (env 일 때 필수) | `{"k1":"<Fernet 키>"}` 와 사용할 키 id |
+| `VAULT_ADDR` / `VAULT_TOKEN` / `VAULT_KV_MOUNT` / `VAULT_KV_PATH` / `VAULT_CACERT` | - | `vault_http` 접속(KV v2) |
+| `ALLOWED_DOMAINS` | (prod 필수) | 쉼표로 나눈 허용 도메인. 토큰 정책보다 먼저 본다 |
+| `SPEND_LIMITS` | - | `[{"host","path","currency","per_call","daily","monthly"}]` JSON. 한국 시간 기준(`LIMIT_UTC_OFFSET_HOURS=9`) |
+| `RESPONSE_SCHEMA` | dev `loose`, prod `strict` | `strict` 는 허용한 응답 필드만 보여 준다 |
+| `APPROVAL_UI_PORT` | `8002` | 승인 화면 포트. `0` 이면 켜지 않는다 |
+| `MAX_PENDING_APPROVALS` | `20` | 동시에 기다릴 수 있는 승인 수 |
+| `WEBHOOK_URL` / `WEBHOOK_KIND` | - / `generic` | 승인 알림. `generic` 또는 `slack` |
 | `AUDIT_HMAC_SALT` | (필수) | 감사 로그 지문용 HMAC salt (랜덤 hex) |
 | `DB_PATH` | `./data/blind_token_proxy.db` | 금고 SQLite 경로 |
 | `MOCK_SHOP_DB_PATH` | `./data/mock_shop.db` | 가짜 상점 SQLite 경로 |
-| `PROXY_HOST` / `PROXY_PORT` | `127.0.0.1` / `8000` | 프록시 바인드 |
+| `PROXY_HOST` / `PROXY_PORT` | `127.0.0.1` / `8000` | 프록시 바인드. 루프백이 아니면 `ALLOW_NONLOCAL_BIND=1` 도 있어야 켜진다 |
 | `MOCK_SHOP_URL` | `http://127.0.0.1:8001` | 가짜 상점 주소 |
 | `ALLOW_LOCAL_MOCK` | `0` | `1`일 때만 `MOCK_SHOP_URL`과 같은 origin의 루프백 `http` 허용 |
 | `REQUEST_TIMEOUT_SECONDS` / `CONNECT_TIMEOUT_SECONDS` | `15` / `5` | 업스트림 타임아웃 |
@@ -388,30 +485,33 @@ v1(같은 날 오전, 73 테스트)을 다섯 관점(PCI/Vault 아키텍처, App
 
 ### 부족한 점 (상용 대비)
 
-HSM/KMS·멀티테넌시·mTLS·PCI DSS 인증·ML 기반 PII 탐지·브라우저 세션 프록시·문서/이미지 처리·불변 감사 저장(해시 체인)·대시보드·클라우드 배포가 없다. **상용 제품의 대체가 아니라 원리 증명 레퍼런스 구현**이다.
+HSM/KMS·멀티테넌시·mTLS·PCI DSS 인증·ML 기반 PII 탐지·브라우저 세션 프록시·문서/이미지 처리·외부 불변 감사 저장·대시보드가 없다. **상용 제품의 대체가 아니라 원리 증명 레퍼런스 구현**이다.
 
 ---
 
-## 현재 한계 (v2 — 정직하게)
+## 현재 한계 (v0.2.0 — 정직하게)
 
-### 실측으로 확인된 마스킹 한계 (`tests/live_mcp_check.py` 우회 실측)
+전체 목록은 [위협 모델](docs/THREAT_MODEL.md)에 있다.
 
-- **응답 마스킹 우회 15가지가 남아 있다.** HTML 태그·글자 끼워넣기(`010<b>2345</b>6789`, `010x2345x6789`), 전화 뒤 8자리만·끝 4자리만 노출, 계좌 일부, 시군구 이름·건물번호, 한글 숫자·로마자·숫자를 글자로 치환, Base32, UTF-16·gzip을 거친 Base64 등이다.
-- **이름 일부 표기는 못 가린다.** `홍*동`, `길동`처럼 일부만 오면 원문 전체가 아니므로 통과한다.
-- 상점이 작정하고 값을 숨기거나 쪼개 보내는 경우까지는 막을 수 없다. **믿을 수 있는 상점만 허용하는 것이 기본 방어**다.
-- 마스킹할 토큰이 파기된 뒤에는 그 값이 응답에 다시 나타나도 가릴 토큰이 없다(암호 파쇄의 대가).
+### 마스킹의 한계
+
+- **아는 변형만 가린다.** v0.1 에서 실측한 우회 15종은 시험으로 확인하지만, 모르는 16번째는 통과할 수 있다. 뜻을 풀어 쓴 글("이천에서 하나 모자란 수"), 임의의 암호, 여러 응답에 나눠 보낸 조각, 이미지가 그렇다.
+- 그래서 주 방어는 응답 필드 허용 목록이다. `message` 같은 자유 문장 필드를 허용하면 그만큼 위험이 늘어난다.
+- **짧은 조각은 문맥이 있어야 가린다.** 전화 끝 4자리나 건물번호만 아무 설명 없이 오면 주문번호·수량과 구별할 수 없어, 필드 이름이나 앞말이 가리킬 때만 가린다.
+- **그 요청에 쓴 토큰만 안다.** 상점이 다른 토큰의 주소·이름을 돌려주면 가리지 못할 수 있다(복호화를 줄인 대가).
+- 가끔 과하게 가린다. 우연히 등록한 번호와 8자리가 이어서 같은 주문번호는 토큰으로 바뀐다.
 
 ### 구조적 한계
 
 - **프록시를 거치지 않는 길은 막지 못한다.** 에이전트가 같은 PC의 셸로 `.env`·DB를 읽거나 상점을 직접 부르면 보호되지 않는다. 에이전트는 다른 OS 사용자나 컨테이너에서 돌리고, 네트워크는 프록시로만 열어야 한다. 파일·터미널을 다루는 다른 MCP가 켜져 있으면 같은 이유로 보호가 깨진다.
 - **오라클 추측이 가능하다.** 에이전트가 짐작한 값을 보내 응답에서 토큰으로 바뀌는지 보면 맞았는지 알 수 있다. v2는 에이전트에게 일률 `POLICY_DENIED`만 주고 거부 5회에 토큰을 동결해 완화했지만 본질적으로 남는다.
-- **승인 지문과 금액 변조의 실전 케이스 하나가 미검증이다.** 승인 뒤 아직 쓰지 않은 요청의 금액을 한도 안의 다른 값(예: 14,000원)으로 바꿔 먼저 보내는 경우. 요청 지문에 금액이 포함되므로 새 승인을 요구하도록 설계했고 단위 테스트(`test_modified_amount_after_approval_not_executed`)도 있지만, 이번 토스 실전 세션에서 직접 확인하지는 않았다.
 - **FPT 입력 제한**: 전화 FPT는 정규화 결과가 `010` 휴대폰일 때만 발급한다. 지역번호·대표번호는 opaque만 쓴다.
 - **에이전트 API는 모든 활성 토큰을 본다**(단일 사용자 전제). `GET /agent/tokens`는 alias·힌트·남은 횟수·만료만 주고 원문·정책 내부값은 주지 않는다.
 - **사용자가 채팅창에 원문을 직접 적으면 에이전트는 이미 본 것이다.** 등록은 분리된 관리자 API에서 해야 한다.
 - 3xx는 502로 끊지만, 업스트림이 4xx/5xx 본문에 원문을 담아 돌려주는 경우는 상태 코드는 유지하되 마스킹해서 통과시킨다(테스트 확인).
-- **단일 마스터 키링은 프로세스 환경변수에 있다.** 키 회전은 되지만 KMS/HSM 봉인은 없다.
-- **Windows**: `requirements-mcp.txt` 한글 주석 때문에 `python -X utf8`이 필요하고, 최신 MSIX Claude Desktop은 설정 경로가 `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json`이다.
+- **KMS/HSM 연동은 없다.** OS 키 저장소의 키는 같은 OS 계정의 다른 프로그램도 읽을 수 있다.
+- **이 프로젝트는 외부 보안 감사를 받지 않았다.**
+- **Windows**: 최신 MSIX Claude Desktop은 설정 경로가 `%LOCALAPPDATA%\Claude-Data\claude_pzs8sxrjxfjjc\claude_desktop_config.json`이다.
 
 ---
 
@@ -430,9 +530,9 @@ HSM/KMS·멀티테넌시·mTLS·PCI DSS 인증·ML 기반 PII 탐지·브라우�
 
 - **키 관리**: 마스터 키를 KMS/HSM에 두고 봉투 암호화, 키 교체 자동화, 접근 기록.
 - **통신·인증**: 에이전트↔프록시 mTLS, 에이전트별 신원과 토큰 소유권, 요청 빈도 제한.
-- **마스킹**: 남은 우회 15가지(Base32·UTF-16·gzip-Base64, 태그·글자 분리, 전화 뒤 8자리), 이름 부분 노출(`홍*동`·`길동`), 동적 정규식·개인정보 탐지기, 도로명주소 API 연동 정규화.
-- **승인·결제**: 승인-지문 결박 실전 케이스 보강, 건별 사용자 승인 UI, 계좌 원문 대신 PG 빌링키·네트워크 토큰.
-- **운영**: 변조 방지 감사 로그(해시 체인), 보존 기간과 완전 삭제 정책, 출구 네트워크 방화벽, 레드팀 테스트 상시화.
+- **마스킹**: 개인정보 탐지기, 도로명주소 API 연동 정규화.
+- **승인·결제**: 계좌 원문 대신 PG 빌링키·네트워크 토큰, 외부 API 키 주입의 일반화, 폼 인코딩.
+- **운영**: 감사 체인 끝 값의 외부 보관 자동화, 보존 기간과 완전 삭제 정책, 출구 네트워크 방화벽, 레드팀 테스트 상시화.
 
 ---
 
@@ -449,6 +549,6 @@ HSM/KMS·멀티테넌시·mTLS·PCI DSS 인증·ML 기반 PII 탐지·브라우�
 
 ---
 
-**만든 사람** 김준서 · 이 저장소는 blind-token-proxy v2(2026-12-29)를 담고 있으며, 토스페이먼츠 테스트 API 실전 검증 결과를 포함합니다. 상용 제품의 대체가 아닌 원리 검증용 레퍼런스 구현입니다.
+**만든 사람** 김준서 · 토스페이먼츠 테스트 API 실전 검증 결과(v0.1, 2026-12-29)를 포함합니다. 상용 제품의 대체가 아닌 원리 검증용 레퍼런스 구현입니다.
 
 **MIT License**

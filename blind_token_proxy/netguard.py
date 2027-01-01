@@ -72,6 +72,14 @@ def host_allowed(host: str, port: int, explicit_port: bool, scheme: str, entries
     return False
 
 
+def domain_allowed(entry: str, domains: tuple[str, ...]) -> bool:
+    """정책의 host 항목이 운영자가 정한 도메인 목록 안에 있는가. 목록이 비면 정책만 본다."""
+    host, port = split_host_entry(entry)
+    return not domains or any(
+        (host, port or 443) == (h, p or 443) for h, p in map(split_host_entry, domains)
+    )
+
+
 def _check_path(raw: str) -> None:
     decoded = unquote(raw)
     if (

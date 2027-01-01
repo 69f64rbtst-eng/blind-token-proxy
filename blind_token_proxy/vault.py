@@ -9,14 +9,19 @@ import secrets
 import sqlite3
 import unicodedata
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
+from cryptography.fernet import Fernet
+
 from .crypto import Keyring, Sealed
+from .control import SCHEMA as CONTROL_SCHEMA
 from .db import Database, now_iso
 from .fpt import FPT_SHAPES, generate_fpt, luhn_valid, normalize_digits, normalize_phone
-from .redactor import Secret
+from .keys import ConfigError, KeyMaterial, KeyProvider
+from .redactor import FailClosedError, Secret, build_redactor
 
 # 문서 스키마와 다른 점: 파기하면 wrapped_dek 를 NULL 로 지워야 하므로 NOT NULL 을 뺐다.
 _SCHEMA = """
@@ -166,12 +171,21 @@ def _hints(type_: str, raw: str, fields: list[str] | None, level: str, bank: str
 
 
 class Vault:
-    def __init__(self, db: Database, keyring: Keyring, salt: str, max_denied: int):
+    def __init__(self, db: Database, keyring: Keyring, salt: str, max_denied: int, claim: bool = True):
+        """claim: 이 프로세스의 키를 '쓰는 키'로 등록한다. 서버만 한다(CLI 는 rotate_key 로만 바꾼다)."""
         self._db = db
         self._keyring = keyring
         self._salt = salt.encode()
         self._max_denied = max_denied
         db.init(_SCHEMA)
+        db.init(CONTROL_SCHEMA)
+        if claim:
+            with db.tx() as tx:
+                self._set_active_kid(tx, keyring.active_kid)
+
+    @staticmethod
+    def _set_active_kid(db: sqlite3.Connection, kid: str) -> None:
+        db.execute("INSERT OR REPLACE INTO control VALUES ('active_kid', ?)", (kid,))
 
     def _real_hash(self, type_: str, raw: str) -> str:
         message = f"{type_}:{normalize(type_, raw)}".encode()
@@ -194,11 +208,22 @@ class Vault:
         if postcode and type_ != "addr":
             raise VaultError(400, "INVALID_POSTCODE")
         hints = _hints(type_, value, hint_fields, hint_level, bank)
-        sealed = self._keyring.seal(value, [*alternates, *([postcode] if postcode else [])])
+        others = [*alternates, *([postcode] if postcode else [])]
+        if hints:  # 에이전트에게 보일 힌트에 원문이 섞이면 발급하지 않는다
+            secret = Secret("tok_check", type_, value, others, hints.get("region", ""))
+            red = build_redactor([secret])
+            shown = {k: v for k, v in hints.items() if k != "last4"}  # 끝 네 자리는 관리자가 골라서 공개한 것
+            if red.sanitize_json(shown) != shown:
+                raise FailClosedError("HINT_LEAK")
         real_hash = self._real_hash(type_, value)
         token_id = "t_" + uuid.uuid4().hex
+        sealed = self._keyring.seal(value, others, token_id)
 
         with self._db.tx() as db:
+            # 켜 둔 사이 rotate-key 가 돌았으면, 곧 지워질 수 있는 옛 키로 새 기록을 만들지 않는다.
+            kid = db.execute("SELECT value FROM control WHERE name = 'active_kid'").fetchone()
+            if kid is None or kid["value"] != self._keyring.active_kid:
+                raise FailClosedError("KEY_ROTATED")
             if db.execute("SELECT 1 FROM tokens WHERE real_hash = ?", (real_hash,)).fetchone():
                 raise VaultError(409, "DUPLICATE_VALUE")
             for _ in range(10):
@@ -270,13 +295,21 @@ class Vault:
                 "SELECT 1 FROM executions WHERE fingerprint = ? AND expires_at > ?", (fp, now_iso())
             ).fetchone() is not None
 
-    def begin_execution(self, fp: str, tokens: list[Token], approval_id: str | None) -> str:
-        """횟수 차감과 지문 등록을 한 트랜잭션으로 한다. 업스트림 멱등 키를 돌려준다."""
+    def begin_execution(
+        self, fp: str, tokens: list[Token], approval_id: str | None,
+        steps: Iterable[Callable[[sqlite3.Connection], None]] = (),
+    ) -> str:
+        """지문 등록, 횟수 차감, steps(승인 소비·한도 차감 등)를 한 트랜잭션으로 한다.
+
+        하나라도 예외를 내면 전부 되돌아간다. 업스트림 멱등 키를 돌려준다.
+        """
         key, now = str(uuid.uuid4()), now_iso()
         with self._db.tx() as db:
             db.execute("DELETE FROM executions WHERE expires_at <= ?", (now,))
             if db.execute("SELECT 1 FROM executions WHERE fingerprint = ?", (fp,)).fetchone():
                 raise Replayed
+            for step in steps:
+                step(db)
             for t in tokens:
                 if not db.execute(
                     "UPDATE tokens SET uses_left = uses_left - 1, last_used_at = ? WHERE id = ?"
@@ -289,19 +322,87 @@ class Vault:
             )
         return key
 
-    def load_secrets(self) -> list[Secret]:
-        """파쇄되지 않은 모든 토큰의 원문. 하나라도 풀리지 않으면 전체를 막는다."""
-        with self._db.tx() as db:
-            rows = db.execute(
-                "SELECT * FROM tokens WHERE ciphertext IS NOT NULL ORDER BY created_at, id"
-            ).fetchall()
+    def reveal(self, aliases: Iterable[str]) -> list[Secret]:
+        """지정한 토큰만 푼다. 금고 전체를 한 번에 푸는 함수는 일부러 두지 않는다.
+
+        부르는 쪽은 쓰고 나면 바로 참조를 버린다.
+        """
         out = []
-        for r in rows:
-            raw, alternates = self._keyring.open(
-                Sealed(r["kid"], r["wrapped_dek"], r["ciphertext"], r["alternates_enc"])
-            )
-            out.append(Secret(r["alias"], r["type"], raw, alternates))
+        for alias in aliases:
+            with self._db.tx() as db:
+                r = db.execute(
+                    "SELECT * FROM tokens WHERE alias = ? AND ciphertext IS NOT NULL", (alias,)
+                ).fetchone()
+            if r is None:
+                raise FailClosedError("TOKEN_UNAVAILABLE")
+            raw, alternates = self._keyring.open(_sealed(r), r["id"])
+            out.append(Secret(alias, r["type"], raw, alternates, json.loads(r["hints_json"]).get("region", "")))
         return out
+
+    def readable(self) -> list[str]:
+        """원문이 아직 남아 있는 토큰의 alias."""
+        with self._db.tx() as db:
+            return [r["alias"] for r in db.execute("SELECT alias FROM tokens WHERE ciphertext IS NOT NULL")]
+
+    def check_keys(self) -> None:
+        """남아 있는 기록 하나의 DEK 를 실제로 풀어 본다. 없으면 암·복호화가 되는지만 본다."""
+        with self._db.tx() as db:
+            r = db.execute("SELECT * FROM tokens WHERE ciphertext IS NOT NULL LIMIT 1").fetchone()
+        self._keyring.rewrap(_sealed(r) if r else self._keyring.seal("check", [], "check"), self._keyring)
+
+    def rewrap(self, target: Keyring) -> int:
+        """남아 있는 모든 DEK 를 target 의 사용 중인 키로 다시 감싼다.
+
+        한 트랜잭션이라 하나라도 실패하면 모든 기록이 옛 키 그대로 남는다.
+        """
+        with self._db.tx() as db:
+            rows = db.execute("SELECT * FROM tokens WHERE ciphertext IS NOT NULL").fetchall()
+            for r in rows:
+                sealed = self._keyring.rewrap(_sealed(r), target)
+                db.execute(
+                    "UPDATE tokens SET kid = ?, wrapped_dek = ? WHERE id = ?",
+                    (sealed.kid, sealed.wrapped_dek, r["id"]),
+                )
+            self._set_active_kid(db, target.active_kid)
+        self._keyring = target
+        return len(rows)
+
+
+def _sealed(r: sqlite3.Row) -> Sealed:
+    return Sealed(r["kid"], r["wrapped_dek"], r["ciphertext"], r["alternates_enc"])
+
+
+@dataclass(frozen=True)
+class Rotation:
+    kid: str
+    records: int
+    removed: tuple[str, ...]
+
+
+def rotate_key(vault: Vault, provider: KeyProvider, to: str | None = None, prune: bool = False) -> Rotation:
+    """새 마스터 키를 만들어(또는 to 로 지정한 키로) 모든 기록의 DEK 를 다시 감싼다.
+
+    순서: 새 키 저장(쓰는 키는 아직 옛것) → DB 한 번에 다시 감싸기 → 쓰는 키 교체 → (prune) 옛 키 삭제.
+    어느 단계에서 멈춰도 DB 를 풀 키는 저장소에 남아 있다.
+    """
+    old = provider.load()
+    if prune and not provider.writable:
+        raise ConfigError("이 키 저장소에서는 옛 키를 직접 지워야 합니다(--prune 을 빼고 실행하세요).")
+    if to is None:
+        if not provider.writable:
+            raise ConfigError("이 키 저장소에는 쓸 수 없습니다. 새 키를 직접 더하고 --to <키 id> 로 지정하세요.")
+        kid = f"k{datetime.now(timezone.utc):%Y%m%d%H%M%S}{secrets.token_hex(2)}"
+        keys = {**old.keys, kid: Fernet.generate_key().decode()}
+        provider.store(KeyMaterial(keys, old.active_kid))
+    else:
+        kid, keys = to, dict(old.keys)
+        if kid not in keys:
+            raise ConfigError("--to 로 지정한 키가 키 저장소에 없습니다.")
+    records = vault.rewrap(Keyring(keys, kid))
+    removed = tuple(k for k in keys if k != kid) if prune else ()
+    if provider.writable:
+        provider.store(KeyMaterial({k: v for k, v in keys.items() if k not in removed}, kid))
+    return Rotation(kid, records, removed)
 
 
 def alias_pattern(aliases: Iterable[str]) -> re.Pattern[str]:

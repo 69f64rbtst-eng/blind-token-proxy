@@ -15,6 +15,15 @@ HOST = "api.tosspayments.com"
 VIRTUAL_ACCOUNTS = "/v1/virtual-accounts"
 # secret 은 웹훅 검증값이고, 영수증·결제창 링크를 열면 구매자 정보가 보일 수 있다.
 _HIDDEN = {"secret", "receipt", "checkout"}
+# 가상계좌 발급 응답에서 보여 줄 필드(1계층 허용 목록). 새로 받은 입금 계좌는 쓸모가 있어 남긴다.
+RESPONSE_FIELDS = (
+    "orderId", "orderName", "paymentKey", "mId", "version", "type", "method", "status", "country",
+    "currency", "totalAmount", "balanceAmount", "suppliedAmount", "vat", "requestedAt", "approvedAt",
+    "secret", "receipt", "checkout", "code", "message",
+    *(f"virtualAccount.{k}" for k in (
+        "accountType", "accountNumber", "bankCode", "customerName", "dueDate", "expired",
+        "settlementStatus", "refundStatus")),
+)
 
 
 def is_toss(target: ValidatedTarget) -> bool:

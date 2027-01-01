@@ -181,12 +181,12 @@ async def scenarios(live: Live, alias: dict[str, str]) -> list[tuple]:
 
 
 async def run(tmp: Path) -> int:
-    agent_token, admin_token = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+    agent_token, admin_token, approver_token = (secrets.token_urlsafe(24) for _ in range(3))
     base = {k: v for k, v in os.environ.items() if k not in ("ADMIN_TOKEN", "AGENT_TOKEN")}
     base |= {"MOCK_SHOP_URL": SHOP, "PYTHONUTF8": "1"}
     vault_keys = json.dumps({"k1": Fernet.generate_key().decode()})
     proxy_env = {
-        **base, "ADMIN_TOKEN": admin_token, "AGENT_TOKEN": agent_token, "VAULT_MASTER_KEYS": vault_keys,
+        **base, "ADMIN_TOKEN": admin_token, "AGENT_TOKEN": agent_token, "APPROVER_TOKEN": approver_token, "VAULT_MASTER_KEYS": vault_keys,
         "VAULT_ACTIVE_KID": "k1", "AUDIT_HMAC_SALT": secrets.token_hex(32), "DB_PATH": str(tmp / "vault.db"),
         "ALLOW_LOCAL_MOCK": "1", "PROXY_HOST": "127.0.0.1", "PROXY_PORT": "8000",
     }
@@ -213,7 +213,8 @@ async def run(tmp: Path) -> int:
                 sys.exit(f"{name} 이(가) 뜨지 않습니다.")
         print("프로세스:", {n: p.pid for n, p in zip(("mock_shop", "server"), processes)})
 
-        admin = httpx.Client(base_url=PROXY, trust_env=False, headers={"Authorization": f"Bearer {admin_token}"})
+        admin = httpx.Client(base_url=PROXY, trust_env=False, headers={
+            "Authorization": f"Bearer {admin_token}", "X-Approver-Token": approver_token})
         alias = {}
         for type_, mode in (("addr", "opaque"), ("phone", "fpt"), ("acct", "opaque"), ("card", "fpt")):
             alias[type_] = admin.post("/admin/tokens", json={

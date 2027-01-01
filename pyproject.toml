@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "blind-token-proxy"
+dynamic = ["version"]
+description = "Local proxy that lets AI agents call APIs with opaque tokens instead of raw personal data, with human approval."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["privacy", "pii", "tokenization", "mcp", "ai-agents", "proxy"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+]
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.30,<1",
+  "httpx>=0.27,<1",
+  "pydantic>=2.7,<3",
+  "cryptography>=43,<60",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.2,<3"]
+keyring = ["keyring>=25,<27"]
+backup = ["shamir-mnemonic>=0.3,<0.4"]
+dev = ["pytest>=8", "shamir-mnemonic>=0.3,<0.4", "ruff>=0.6", "build>=1.2"]
+
+[project.scripts]
+btp = "blind_token_proxy.cli:main"
+
+[project.urls]
+Repository = "https://github.com/69f64rbtst-eng/blind-token-proxy"
+
+[tool.setuptools]
+packages = ["blind_token_proxy"]
+
+[tool.setuptools.dynamic]
+version = { attr = "blind_token_proxy.__version__" }
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "S"]
+# S101: assert in tests. S603/S607: fixed commands. S608: column names come from constants, never from input.
+ignore = ["S603", "S607", "S608", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]

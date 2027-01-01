@@ -27,6 +27,14 @@ class Database:
             for statement in schema.split(";"):
                 db.execute(statement)
 
+    def add_columns(self, table: str, columns: dict[str, str]) -> None:
+        """예전 판이 만든 DB 에 새 컬럼을 더한다."""
+        with self.tx() as db:
+            have = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns.items():
+                if name not in have:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         """쓰기 잠금을 먼저 잡는 트랜잭션. 예외가 나면 전부 되돌린다."""
