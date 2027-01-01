@@ -34,6 +34,7 @@ from .approvals import Approvals
 from .audit import Audit
 from .config import Settings
 from .keys import ConfigError
+from .lifecycle import ShuttingDown
 from .notifier import Notice, NotifyFailed
 from .policy import needs_step_up
 from .proxy import ProxyEngine
@@ -171,7 +172,8 @@ class ApprovalBot(ABC):
     def perform(self, click: Click, checked: Checked) -> Reply:
         """승인 대기 상태에서만 한 번 통과한다. 이중 클릭·만료·다른 곳에서 먼저 처리한 경우는 여기서 걸린다."""
         row = checked.row
-        done = self._engine.decide(row["id"], row["request_digest"], checked.approve, f"VIA_{self.name}")
+        with self._engine.lifecycle.work():
+            done = self._engine.decide(row["id"], row["request_digest"], checked.approve, f"VIA_{self.name}")
         if not done.accepted:
             state = _STATES.get(self._approvals.state(row["id"]) or "", "처리할 수 없음")
             self._audit.log("approval_refused", error="REPLAY_BLOCKED", reason_code="APPROVAL_NOT_PENDING",
@@ -186,7 +188,10 @@ class ApprovalBot(ABC):
 
     def handle(self, click: Click) -> Reply:
         checked = self.check(click)
-        reply = checked if isinstance(checked, Reply) else self.perform(click, checked)
+        try:
+            reply = checked if isinstance(checked, Reply) else self.perform(click, checked)
+        except ShuttingDown:
+            reply = Reply(503, "PROXY_SHUTTING_DOWN", "프록시가 종료되는 중이라 처리하지 않았습니다.")
         self._quietly(self._answer, click, reply.text)
         return reply
 

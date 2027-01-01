@@ -96,7 +96,7 @@ def create_extension_app(
     def tokenize(text: str) -> dict[str, Any]:
         ready()
         try:
-            found = detector.detect(text)
+            found, harmless = detector.scan(text)
             if len(found) > MAX_ITEMS:
                 raise Refused(422, "TOO_MANY_ITEMS")
             aliases: dict[tuple[str, str], str] = {}
@@ -113,7 +113,8 @@ def create_extension_app(
                 last = f.end
                 replacements.append({"start": start, "end": end, "alias": alias, "type": f.type})
             masked = "".join([*out, text[last:]])
-            if detector.detect(masked):  # 바꾼 뒤에도 남아 있으면 보내지 않게 한다
+            # 바꾼 뒤에도 남아 있으면 보내지 않게 한다. 토큰이 끼어 문맥과의 거리가 달라진 예외 번호는 앞의 판단을 따른다.
+            if any(f.value not in harmless for f in detector.detect(masked)):
                 raise Refused(422, "STILL_SENSITIVE")
         except detector.Unsupported:
             raise Refused(422, "UNSUPPORTED_VALUE") from None

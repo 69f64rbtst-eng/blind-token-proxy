@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import os
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ from .crypto import Keyring
 from .db import Database
 from .extension_api import create_extension_app
 from .keys import ConfigError, get_provider
+from .lifecycle import SHUTDOWN_PATH, Gate
 from .limits import SpendLedger
 from .netguard import SSRFBlocked, domain_allowed, split_host_entry
 from .notifier import Notifier
@@ -166,7 +168,7 @@ def _approver(expected: str | None):
 
 def create_app(
     settings: Settings, transport: httpx.BaseTransport | None = None,
-    key_check: Callable[[], object] | None = None,
+    key_check: Callable[[], object] | None = None, shutdown_token: str | None = None,
 ) -> FastAPI:
     """transport 는 테스트에서 외부 전송을 바꿔 끼울 때만 쓴다. key_check 는 /readyz 가 부른다."""
     db = Database(settings.db_path)
@@ -180,6 +182,7 @@ def create_app(
     switch = KillSwitch(db)
     notifier = Notifier(settings.webhook_url, settings.webhook_kind, transport) if settings.webhook_url else None
     engine = ProxyEngine(settings, vault, approvals, audit, ledger, switch, notifier, transport)
+    lifecycle = engine.lifecycle
     engine.bots = build_bots(settings, approvals, engine, audit, transport)
     is_approver = _approver(settings.approver_token)
 
@@ -220,7 +223,22 @@ def create_app(
 
     @app.get("/healthz")
     def healthz() -> dict[str, Any]:
-        return {"ok": True, "service": SERVICE}
+        return {"ok": True, "service": SERVICE, **({"shutting_down": True} if lifecycle.shutting_down else {})}
+
+    @app.post(SHUTDOWN_PATH)
+    def shutdown(request: Request) -> JSONResponse:
+        """native host 만 부른다. 서버를 켤 때 받은 일회성 토큰이 있을 때만 살아 있는 경로다."""
+        if shutdown_token is None:
+            raise APIError(404, "NOT_FOUND")
+        given = request.headers.get("x-btp-shutdown-token", "")
+        if (
+            request.client is None or request.client.host not in ("127.0.0.1", "::1")
+            or "origin" in request.headers  # 브라우저가 보낸 요청은 토큰이 맞아도 받지 않는다
+            or not hmac.compare_digest(given.encode(), shutdown_token.encode())
+        ):
+            raise APIError(403, "FORBIDDEN")
+        lifecycle.begin()
+        return JSONResponse({"ok": True, "shutting_down": True}, 202)
 
     ready_cache: dict[str, Any] = {"at": float("-inf")}
 
@@ -367,10 +385,18 @@ def create_app(
     app.include_router(agent)
     if settings.allowed_ext_id:
         app.mount("/ext", create_extension_app(settings, vault, switch, audit, purge))
+    app.add_middleware(Gate, lifecycle=lifecycle)  # 마지막에 더한 것이 가장 바깥이다
     return app
 
 
+def take_shutdown_token() -> str | None:
+    """환경변수에서 꺼내면서 지운다. 뒤에 만드는 자식 프로세스나 진단 출력에 남지 않는다."""
+    token = os.environ.pop("BTP_SHUTDOWN_TOKEN", None)
+    return token if token and len(token) >= 32 else None
+
+
 def main(env_file: str = ".env") -> None:
+    shutdown_token = take_shutdown_token()  # 다른 무엇보다 먼저
     import uvicorn
 
     from . import logs
@@ -385,12 +411,12 @@ def main(env_file: str = ".env") -> None:
             raise ConfigError("쓰고 있는 키가 저장소에 없습니다.")
 
     # access 로그는 끈다. DELETE /admin/tokens/{alias} 처럼 경로에 alias 가 들어갈 수 있다.
-    app = create_app(settings, key_check=key_check)
-    bots = app.state.engine.bots
+    app = create_app(settings, key_check=key_check, shutdown_token=shutdown_token)
+    bots, lifecycle = app.state.engine.bots, app.state.engine.lifecycle
 
     def serve_beside(side: FastAPI, port: int) -> None:
         """포트를 따로 쓰고 언제나 루프백에만 연다."""
-        beside = uvicorn.Server(uvicorn.Config(side, host="127.0.0.1", port=port, access_log=False, log_config=None))
+        beside = uvicorn.Server(uvicorn.Config(Gate(side, lifecycle), host="127.0.0.1", port=port, access_log=False, log_config=None))
         threading.Thread(target=beside.run, daemon=True).start()
 
     if settings.bot_webhooks:
@@ -401,10 +427,37 @@ def main(env_file: str = ".env") -> None:
     if settings.approver_token and settings.approval_ui_port:
         serve_beside(create_approval_app(app, settings), settings.approval_ui_port)
         print(f"승인 화면: http://127.0.0.1:{settings.approval_ui_port}/", file=sys.stderr, flush=True)
-    uvicorn.run(
-        app, host=settings.proxy_host, port=settings.proxy_port,
-        access_log=False, log_config=None,
-    )
+    server = uvicorn.Server(uvicorn.Config(
+        app, host=settings.proxy_host, port=settings.proxy_port, access_log=False, log_config=None,
+        forwarded_allow_ips="127.0.0.1",  # 환경변수로 넓히면 먼 곳에서 온 요청이 루프백인 척할 수 있다
+    ))
+
+    def finish() -> None:
+        if shutdown_token:
+            from .native_host import clear_shutdown_token
+
+            clear_shutdown_token(shutdown_token)
+
+    def drained(left: int) -> None:
+        print(f"종료합니다(끝내지 못한 요청 {left}개).", file=sys.stderr, flush=True)
+        server.config.timeout_graceful_shutdown = 1  # 일은 이미 기다렸다. 놀고 있는 연결만 닫는다
+        server.should_exit = True
+        if left:  # 응답을 기다리는 스레드가 남아 있으면 서버가 스스로 끝나지 못한다
+            time.sleep(1)
+            finish()
+            os._exit(0)
+
+    lifecycle.on_drained(drained)
+    if settings.idle_timeout_minutes:
+        lifecycle.watch_idle(settings.idle_timeout_minutes, app.state.approvals.waiting)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        finish()
+    if not server.started:
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

@@ -98,6 +98,14 @@ class Approvals:
             )
             return db.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
 
+    def waiting(self) -> int:
+        """사람이나 에이전트를 기다리는 요청 수(승인됐지만 아직 실행되지 않은 것 포함)."""
+        with self._db.tx() as db:
+            return db.execute(
+                "SELECT count(*) AS n FROM approvals WHERE status IN ('pending', 'approved') AND expires_at > ?",
+                (now_iso(),),
+            ).fetchone()["n"]
+
     def get_by_fingerprint(self, fp: str) -> sqlite3.Row | None:
         with self._db.tx() as db:
             return db.execute(

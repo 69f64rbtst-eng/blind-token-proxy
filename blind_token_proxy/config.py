@@ -75,6 +75,7 @@ class Settings:
     slack_mode: str = "socket"  # socket | webhook
     slack_signing_secret: str | None = field(default=None, repr=False)
     btp_bot_stepup_threshold: int = 100_000  # 원. 넘으면 메신저에서 승인할 수 없다
+    idle_timeout_minutes: int = 0  # 이만큼 쓰지 않으면 스스로 종료한다. 0 이면 끄지 않는다
     bot_webhook_port: int = 0  # webhook 모드에서만. 언제나 127.0.0.1 에 연다
 
     def __post_init__(self) -> None:
@@ -115,6 +116,8 @@ class Settings:
             raise ConfigError("LIMIT_UTC_OFFSET_HOURS 는 -12 에서 14 사이여야 합니다.")
         if self.proxy_host not in LOOPBACK and not self.allow_nonlocal_bind:
             raise ConfigError("PROXY_HOST 가 루프백이 아닙니다. 정말 필요하면 ALLOW_NONLOCAL_BIND=1 을 함께 쓰세요.")
+        if type(self.idle_timeout_minutes) is not int or not 0 <= self.idle_timeout_minutes <= 100_000:
+            raise ConfigError("IDLE_TIMEOUT_MINUTES 는 0 이상의 정수여야 합니다.")
         self._check_extension()
         self._check_bots()
         if self.btp_env == "prod":
@@ -240,7 +243,7 @@ class Settings:
             ("ALLOWED_EXT_ID", str), ("EXT_TOKEN_TTL_SECONDS", int), ("BOT_WEBHOOK_PORT", int),
             ("TELEGRAM_CHAT_ID", str), ("TELEGRAM_ALLOWED_USER_IDS", names), ("TELEGRAM_MODE", str),
             ("SLACK_CHANNEL_ID", str), ("SLACK_ALLOWED_APPROVER_IDS", names), ("SLACK_MODE", str),
-            ("BTP_BOT_STEPUP_THRESHOLD", int),
+            ("BTP_BOT_STEPUP_THRESHOLD", int), ("IDLE_TIMEOUT_MINUTES", _minutes),
         ):
             if env.get(name):
                 try:
@@ -255,6 +258,12 @@ class Settings:
             audit_hmac_salt=required("AUDIT_HMAC_SALT"),
             **options,
         )
+
+
+def _minutes(value: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,6}", value):  # int() 는 "+5"·"1_0"·" 5 " 도 받는다
+        raise ValueError
+    return int(value)
 
 
 def weak_secret(value: str) -> bool:

@@ -11,6 +11,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shlex
 import signal
 import socket
@@ -25,6 +26,7 @@ from typing import Any, BinaryIO
 
 from .config import load_env
 from .keys import ConfigError
+from .lifecycle import DRAIN_SECONDS, SHUTDOWN_PATH
 from .server import SERVICE
 
 HOST_NAME = "com.blindtokenproxy.host"
@@ -129,7 +131,7 @@ def _paths() -> dict[str, Path]:
         manifest = Path.home() / ".config/google-chrome/NativeMessagingHosts" / name
     return {
         "state": base / "native_host.json", "install": base / "native_host_install.json",
-        "lock": base / "native_host.lock", "log": base / "server.log",
+        "lock": base / "native_host.lock", "token": base / "shutdown.token", "log": base / "server.log",
         "wrapper": base / ("native_host.bat" if WINDOWS else "native_host.sh"), "manifest": manifest,
     }
 
@@ -266,14 +268,14 @@ def terminate(pid: int, created: str) -> bool:
 
 
 def probe(host: str, port: int) -> str:
-    """ours: blind-token-proxy 가 답함 / other: 다른 프로그램이 쓰는 포트 / free: 아무도 없음"""
+    """ours: blind-token-proxy 가 답함 / stopping: 그것이 종료되는 중 / other: 다른 프로그램의 포트 / free: 아무도 없음"""
     connection = http.client.HTTPConnection(host, port, timeout=1)  # 환경변수 프록시를 쓰지 않는다
     try:
         connection.request("GET", "/healthz")
         response = connection.getresponse()
         data = json.loads(response.read(1024))
         if response.status == 200 and type(data) is dict and data.get("service") == SERVICE and data.get("ok") is True:
-            return "ours"
+            return "stopping" if data.get("shutting_down") is True else "ours"
         return "other"
     except ConnectionRefusedError:
         return "free"
@@ -286,6 +288,47 @@ def probe(host: str, port: int) -> str:
             return "free"
     finally:
         connection.close()
+
+
+def read_shutdown_token() -> str | None:
+    try:
+        token = _paths()["token"].read_text(encoding="ascii")
+    except (OSError, ValueError):
+        return None
+    return token if re.fullmatch(r"[A-Za-z0-9_\-]{43}", token) else None
+
+
+def clear_shutdown_token(token: str) -> None:
+    """서버가 끝나면서 부른다. 그 사이 새로 켠 서버의 토큰이면 두고 간다."""
+    with contextlib.suppress(OSError, ConfigError):
+        if read_shutdown_token() == token:
+            _paths()["token"].unlink(missing_ok=True)
+
+
+def ask_shutdown(host: str, port: int) -> bool:
+    """저장해 둔 토큰으로 스스로 끝내 달라고 한다. 받아들였으면 True."""
+    token = read_shutdown_token()
+    if token is None or probe(host, port) not in ("ours", "stopping"):  # 다른 프로그램에는 토큰을 보내지 않는다
+        return False
+    connection = http.client.HTTPConnection(host, port, timeout=3)
+    try:
+        connection.request("POST", SHUTDOWN_PATH, headers={"X-BTP-Shutdown-Token": token, "Content-Length": "0"})
+        return connection.getresponse().status == 202
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def shut_down(host: str, port: int, pid: int | None, created: str | None) -> bool:
+    """먼저 부탁하고, 안 되면 PID 와 생성 시각을 다시 확인한 뒤 강제로 끝낸다. 끝난 것을 확인하면 True."""
+    if ask_shutdown(host, port):
+        deadline = time.monotonic() + DRAIN_SECONDS + 4
+        while time.monotonic() < deadline:
+            if (pid is None or create_time(pid) != created) and probe(host, port) not in ("ours", "stopping"):
+                return True
+            time.sleep(0.1)
+    return pid is None or created is None or terminate(pid, created)
 
 
 @dataclass(frozen=True)
@@ -324,7 +367,9 @@ class Controller:
         return Managed(pid, created, port)
 
     def _forget(self) -> None:
-        self._paths["state"].unlink(missing_ok=True)
+        """끝난 서버의 상태와 종료 토큰을 지운다."""
+        for name in ("state", "token"):
+            self._paths[name].unlink(missing_ok=True)
 
     def status(self, error: str | None = None) -> dict[str, Any]:
         state = self._load()
@@ -333,11 +378,14 @@ class Controller:
         found = probe(self._host, port)
         if error is None and found == "other" and mine is None:
             error = "PORT_IN_USE"
-        return _reply(error in (None, "PORT_IN_USE"), found == "ours", mine is not None, mine.pid if mine else None,
+        return _reply(error in (None, "PORT_IN_USE"), found in ("ours", "stopping"), mine is not None, mine.pid if mine else None,
                       self._host, port, error)
 
     def start(self) -> dict[str, Any]:
         with _lock(self._paths["lock"]):
+            deadline = time.monotonic() + DRAIN_SECONDS + 4
+            while probe(self._host, self._port) == "stopping" and time.monotonic() < deadline:
+                time.sleep(0.1)  # 유휴 종료가 막 시작됐다. 곧 꺼질 서버를 켜져 있다고 답하지 않는다
             now = self.status()
             if now["running"]:
                 return now  # 누가 켰든 이미 켜져 있으면 또 켜지 않는다
@@ -357,13 +405,16 @@ class Controller:
                 _write_private(self._paths["state"], json.dumps({
                     "pid": child.pid, "create_time": created, "repo_dir": str(self._repo), "port": self._port,
                 }).encode())
+                _write_private(self._paths["token"], self._shutdown_token.encode("ascii"))
             except Exception:  # 적어 두지 못하면 나중에 끌 수 없으므로 켜지 않는다
                 child.kill()
                 child.wait(STOP_SECONDS)
+                self._forget()
                 return self.status("START_FAILED")
             return self._wait(child)
 
     def _spawn(self) -> subprocess.Popen:
+        self._shutdown_token = secrets.token_urlsafe(32)  # 켤 때마다 새로 만든다
         log = self._paths["log"]
         if log.exists() and log.stat().st_size > MAX_LOG:
             log.unlink()
@@ -379,7 +430,8 @@ class Controller:
                 try:
                     return subprocess.Popen(
                         [sys.executable, "-m", "blind_token_proxy.cli", "serve"], cwd=self._repo,
-                        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
+                             "BTP_SHUTDOWN_TOKEN": self._shutdown_token},
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=fd, close_fds=True, **options,
                     )
                 except OSError:
@@ -405,13 +457,13 @@ class Controller:
     def stop(self) -> dict[str, Any]:
         with _lock(self._paths["lock"]):
             state = self._load()
-            if state is not None:
-                current = create_time(state.pid)
-                if current is not None and current != state.create_time:
-                    self._forget()  # 내가 켠 프로세스는 이미 없고 PID 만 다른 프로그램이 쓰고 있다
-                    return self.status("PID_MISMATCH")
-                if current is not None and not terminate(state.pid, state.create_time):
-                    return self.status("STOP_FAILED")
+            current = create_time(state.pid) if state else None
+            if state is not None and current is not None and current != state.create_time:
+                self._forget()  # 내가 켠 프로세스는 이미 없고 PID 만 다른 프로그램이 쓰고 있다
+                return self.status("PID_MISMATCH")
+            # 팝업을 닫았다 열면 이 호스트는 켤 때와 다른 프로세스다. 필요한 것은 모두 파일에서 읽는다.
+            if not shut_down(self._host, state.port if state else self._port, state.pid if current else None, current):
+                return self.status("STOP_FAILED")
             self._forget()
             deadline = time.monotonic() + STOP_SECONDS
             while state is not None and probe(self._host, state.port) == "ours" and time.monotonic() < deadline:
@@ -524,7 +576,9 @@ def uninstall() -> bool:
     paths = _paths()
     data, stopped = _read_json(paths["state"]), False
     if isinstance(data, dict) and type(data.get("pid")) is int and create_time(data["pid"]) == data.get("create_time"):
-        stopped = terminate(data["pid"], data["create_time"])
+        port = data.get("port")
+        stopped = shut_down("127.0.0.1", port if type(port) is int and 0 < port < 65536 else 8000,
+                            data["pid"], data["create_time"])
         if not stopped:
             raise ConfigError("스위치로 켠 서버를 끄지 못해 지우지 않았습니다. 작업 관리자에서 끈 뒤 다시 하세요.")
     if WINDOWS:

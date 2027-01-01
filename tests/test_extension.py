@@ -13,7 +13,7 @@ from test_ops import ROOT
 from blind_token_proxy import cli, report
 from blind_token_proxy.crypto import Keyring
 from blind_token_proxy.db import Database
-from blind_token_proxy.detector import Unsupported, detect
+from blind_token_proxy.detector import Unsupported, business_number_valid, detect
 from blind_token_proxy.keys import ConfigError
 from blind_token_proxy.redactor import build_redactor
 from blind_token_proxy.vault import Vault
@@ -183,6 +183,109 @@ def test_detects(text, kinds):
 ])
 def test_ordinary_text_untouched(text):
     assert detect(text) == []
+
+
+# ---- 카드 검사 숫자 ----
+
+
+@pytest.mark.parametrize("card", [
+    "4532 1920 8374 5616", "4532-1920-8374-5616", "4532192083745616", "453219 2083745616", "4532-192083745616",
+    "9410 1234 5678 9010", "9410123456789010", "3782 822463 10005", "378282246310005", "37828-22463-10005",
+    "카드번호4532 1920 8374 5616입니다", "４５３２ １９２０ ８３７４ ５６１６",
+])
+def test_luhn_valid_card_is_card(ext, card):
+    assert [f.type for f in detect(card)] == ["card"]
+    assert re.search(r"tok_card_\w{12}", ext.tokenize(card)["text"]) and "8374" not in ext.tokenize(card)["text"]
+
+
+@pytest.mark.parametrize("text", ["4532 1920 8374 5612", "4532-1920-8374-5612", "결제 4532 1920 8374 5612 입니다"])
+def test_luhn_failure_is_still_masked(ext, text):
+    masked = ext.tokenize(text)
+    assert [r["type"] for r in masked["replacements"]] == ["acct"] and "4532" not in masked["text"]
+
+
+def test_account_that_passes_luhn_by_chance_is_masked_as_card():
+    assert [f.type for f in detect("국민은행 1234567890123452")] == ["card"]
+    assert [f.type for f in detect("110-1234-5678-9012")] == ["card"]
+
+
+def test_loose_card_match_does_not_cut_a_phone_number():
+    """앞 숫자와 전화번호 앞부분을 묶으면 검사 숫자가 맞는다. 그래도 전화번호는 통째로 가려야 한다."""
+    assert [(f.type, f.value) for f in detect("123456789 010-1003-5678")] == [("phone", "010-1003-5678")]
+
+
+# ---- 사업자등록번호·주문번호 예외 ----
+
+BUSINESS, ORDER = "123-45-67891", "2026-1229-0001"  # 사업자번호는 검증 숫자만 맞춘 합성 값
+
+
+def masked(text, value):
+    """value 가 나오는 모든 자리가 가려졌는가."""
+    found = detect(text)
+    spots = [m.span() for m in re.finditer(re.escape(value), text)]
+    assert spots
+    return all(any(f.start <= s and e <= f.end for f in found) for s, e in spots)
+
+
+@pytest.mark.parametrize("text", [
+    f"사업자등록번호 {BUSINESS}", f"사업자번호: {BUSINESS}", f"{BUSINESS} (사업자)", f"상호 가나다, 사업자 {BUSINESS} 입니다",
+    f"주문번호: {ORDER}", f"{ORDER} 영수증", f"예약번호 {ORDER} 확인", f"주문 {ORDER}, 배송 문의", "주문번호 2028-0229-1234",
+])
+def test_verified_numbers_in_context_are_left_alone(ext, text):
+    assert detect(text) == [] and ext.tokenize(text) == {"text": text, "replacements": []}
+
+
+@pytest.mark.parametrize("text", [
+    BUSINESS, f"번호 {BUSINESS}", f"주문번호 {BUSINESS}", "사업자등록번호 214-86-54321", "사업자등록번호 123-45-67890",
+    f"사업자등록번호{'.' * 16}{BUSINESS}", f"사업자등록번호 {BUSINESS}-1", f"사업자등록번호 12{BUSINESS}",
+])
+def test_business_number_masked_without_every_condition(text):
+    assert masked(text, re.search(r"\d{3}-\d\d-\d{5}", text)[0])
+
+
+@pytest.mark.parametrize("text", [
+    ORDER, f"입금 계좌 {ORDER}", f"사업자번호 {ORDER}", f"주문번호{'.' * 16}{ORDER}",
+    "주문번호: 2026-0231-0001", "주문번호: 2026-0431-0001", "주문번호: 2027-0229-0001", "주문번호: 2026-1329-0001",
+    "주문번호: 2026-0001-0001", "주문번호: 2026-1200-0001", "주문번호: 1999-1229-0001", "주문번호: 2026-1229-00011",
+])
+def test_order_number_masked_without_every_condition(text):
+    assert masked(text, re.search(r"\d{4}-\d{4}-\d{4,5}", text)[0])
+
+
+@pytest.mark.parametrize("danger", [
+    "계좌", "입금", "송금", "은행", "이체", "카드", "계 좌", "계\u200b좌", "계-좌", "입\n금", "농협", "통장", "bank", "ACCOUNT",
+    "\u1100\u1168\u110c\u116a",
+])
+@pytest.mark.parametrize("shape", ["{d} {c} {n}", "{c} {n} {d}", "{c} {d} {n}", "{n} {c} {d}", "{d}\n{c}: {n}", "{c}: {n}\n{d}"])
+def test_money_word_nearby_always_masks(danger, shape):
+    for context, number in (("사업자번호", BUSINESS), ("주문번호", ORDER)):
+        assert masked(shape.format(d=danger, c=context, n=number), number)
+
+
+def test_bank_name_right_before_number_masks():
+    assert masked(f"사업자 신한 {BUSINESS}", BUSINESS) and masked(f"주문 국민 {ORDER}", ORDER)
+
+
+def test_same_number_is_masked_everywhere_once_it_is_masked_anywhere():
+    text = f"주문번호 {ORDER} 은 잘 받았습니다. 그런데 돈은 어디로 보내면 되나요? 입금 계좌 {ORDER}"
+    assert masked(text, ORDER) and len(detect(text)) == 2
+
+
+def test_exception_does_not_uncover_neighbours(ext):
+    text = f"주문번호 {ORDER} 연락처 010-1234-5678, 사업자번호 {BUSINESS} 주민 900101-1234567"
+    r = ext.tokenize(text)
+    assert [x["type"] for x in r["replacements"]] == ["phone", "rrn"] and ORDER in r["text"] and BUSINESS in r["text"]
+
+
+def test_longer_token_between_context_and_number_does_not_block_sending(ext):
+    r = ext.tokenize(f"주문 hong@a.kr {ORDER}")
+    assert re.fullmatch(rf"주문 tok_email_\w{{12}} {ORDER}", r["text"])
+
+
+def test_business_checksum_accepts_one_last_digit_only():
+    for head in ("123-45-6789", "214-86-5432", "000-00-0000", "999-99-9999"):
+        assert sum(business_number_valid(head + str(d)) for d in range(10)) == 1
+    assert business_number_valid(BUSINESS) and not business_number_valid("214-86-54321")
 
 
 def test_unstorable_email_blocks_instead_of_passing(ext):

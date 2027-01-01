@@ -26,6 +26,7 @@ from .approvals import Approvals, Binding, TooManyPending, fingerprint
 from .audit import Audit
 from .config import Settings
 from .control import KillSwitch, Paused
+from .lifecycle import Lifecycle
 from .limits import SpendLedger, charges_for
 from .notifier import Notice, Notifier, NotifyFailed
 from .policy import PolicyDenied
@@ -123,6 +124,7 @@ class ProxyEngine:
         self._approvals = approvals
         self._audit = audit
         self._transport = transport
+        self.lifecycle = Lifecycle()
         self._lock = threading.Lock()
         self._waiting: OrderedDict[str, tuple[float, Any]] = OrderedDict()  # 승인을 기다리는 요청(토큰 상태)
         self._results: OrderedDict[str, tuple[float, Any]] = OrderedDict()  # 승인 화면에서 실행한 결과(마스킹됨)

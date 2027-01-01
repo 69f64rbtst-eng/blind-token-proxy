@@ -25,6 +25,13 @@ btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000,
 | 에이전트를 다른 OS 계정이나 컨테이너에서 돌릴 수 있는 경우 | 에이전트가 같은 계정의 파일·터미널을 마음대로 쓰는 경우(키와 DB 를 직접 읽을 수 있다) |
 | 원리를 읽고 고쳐 쓸 사람 | PCI DSS 인증이나 외부 보안 감사를 받은 제품이 필요한 경우(둘 다 받지 않았다) |
 
+## v0.3.2 에서 바뀐 것
+
+- **카드 판별**: 검사 숫자(Luhn)가 맞는 15~16자리는 끊는 자리와 상관없이 카드로 가린다. 틀려도 네 자리씩 끊은 16자리는 전처럼 가린다.
+- **덜 가리는 예외 둘**: 사업자등록번호(3-2-5)와 주문번호(`20XX-MMDD-XXXX`)는 검증 숫자 또는 실제 날짜가 맞고, 앞뒤 15자에 사업자·주문 같은 말이 있고, 앞뒤 20자에 계좌·입금·송금·은행·이체·카드 같은 말이 없을 때만 그대로 둔다. 띄어쓰기와 기호는 빼고 센다. 하나라도 어긋나면 가린다.
+- **정상 종료**: 스위치를 끄면 새 요청은 `503` 으로 거부하고, 하던 일은 5초까지 기다린 뒤 끝난다. 답이 없을 때만 강제로 끝낸다.
+- **유휴 자동 종료**: `IDLE_TIMEOUT_MINUTES` 를 정하면 그 시간 동안 요청도 승인 대기도 없을 때 스스로 꺼진다. 기본은 꺼지지 않는다. 확장이 15초마다 보내는 상태 확인은 요청으로 세지 않으므로, 채팅 창을 열어 두기만 해도 꺼질 수 있다(꺼지면 전송은 막힌다).
+
 ## v0.3.1 에서 더한 것
 
 - **서버 ON/OFF 스위치**: 크롬 확장 팝업에서 `btp serve` 를 켜고 끈다. `btp native-host install --ext-id <ID>` 로 한 번 등록한다([안내](extensions/chrome/README.md)).
@@ -94,9 +101,9 @@ btp report --from 2026-12-01 --to 2026-12-31 --format md --out report.md   # jso
 ## Docker (리눅스)
 
 ```bash
-docker build -t blind-token-proxy:0.3.1 .
+docker build -t blind-token-proxy:0.3.2 .
 docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.3.1
+  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.3.2
 ```
 
 컨테이너 안에서도 `127.0.0.1` 에만 열리므로 `-p` 로는 닿지 않는다. 키는 `KEY_PROVIDER=vault_http` 로 받는다. 환경변수는 `docker inspect` 에 보이므로, 비밀값은 파일로 붙이고 `ADMIN_TOKEN_FILE`·`AGENT_TOKEN_FILE`·`APPROVER_TOKEN_FILE`·`AUDIT_HMAC_SALT_FILE`·`VAULT_TOKEN_FILE` 을 쓰는 편이 낫다.
@@ -245,7 +252,7 @@ AI 에이전트가 사용자를 대신해 **예약·주문·결제**를 하려�
 - 마스킹 결과를 `assert_no_leak`(NFC·NFKD·percent-decode·Base64 디코드 재검색)로 다시 스캔한다. 하나라도 남으면 `FailClosedError` → 502로 본문을 숨긴다.
 - 응답 Content-Type은 JSON 계열·`text/*`·`application/x-www-form-urlencoded`만 허용. 그 밖(이미지·octet-stream 등)은 502. 응답 헤더는 `content-type`, `content-language`만 남기고 나머지(`Set-Cookie`, `X-*`, `Location`)는 버린다.
 - 응답 최대 2 MiB, 연결 5초·전체 15초. 초과·타임아웃·업스트림 오류는 모두 502 고정 문구.
-- 에이전트에게 보이는 오류 코드는 `400 BAD_REQUEST`, `403 POLICY_DENIED`, `409 REPLAY_BLOCKED`, `502 PROXY_FAIL_CLOSED`, `503 PROXY_PAUSED`와 `202 pending_approval`뿐이다.
+- 에이전트에게 보이는 오류 코드는 `400 BAD_REQUEST`, `403 POLICY_DENIED`, `409 REPLAY_BLOCKED`, `502 PROXY_FAIL_CLOSED`, `503 PROXY_PAUSED`, `503 PROXY_SHUTTING_DOWN`과 `202 pending_approval`뿐이다.
 
 ### 감사 로그 — `audit.py`
 
@@ -309,6 +316,7 @@ blind-token-proxy/
 │   ├── bot_approvals.py # Telegram·Slack 승인 봇
 │   ├── extension_api.py # 크롬 확장용 /ext 경로
 │   ├── native_host.py   # 확장의 서버 스위치(Native Messaging)
+│   ├── lifecycle.py     # 정상 종료·유휴 자동 종료
 │   ├── detector.py      # 글에서 개인정보 모양 찾기
 │   ├── limits.py        # 수신처별 건당·하루·한 달 한도
 │   ├── control.py       # 비상 정지
@@ -337,7 +345,7 @@ blind-token-proxy/
 │   ├── test_failclosed.py
 │   ├── test_zero_leak.py
 │   ├── test_toss.py · test_keys.py · test_ops.py
-│   ├── test_bot_approvals.py · test_extension.py · test_native_host.py
+│   ├── test_bot_approvals.py · test_extension.py · test_native_host.py · test_lifecycle.py
 │   └── live_mcp_check.py   # 실제 stdio MCP 프로세스 연동 시험
 ├── requirements.txt
 ├── requirements-mcp.txt
@@ -465,6 +473,7 @@ Copy-Item .env.example .env      # 메모장에서 TOSS_TEST_SECRET_KEY= 에 테
 | `EXT_TOKEN_TTL_SECONDS` | `86400` | 확장이 만든 토큰의 보관 시간 |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USER_IDS` | - | Telegram 승인 봇 |
 | `SLACK_BOT_TOKEN` / `SLACK_APP_TOKEN` / `SLACK_CHANNEL_ID` / `SLACK_ALLOWED_APPROVER_IDS` | - | Slack 승인 봇(`pip install -e ".[slack]"`) |
+| `IDLE_TIMEOUT_MINUTES` | `0` | 이만큼(분) 요청도 승인 대기도 없으면 스스로 종료한다. `0` 이면 끄지 않는다. 음수나 정수가 아닌 값이면 켜지지 않는다 |
 | `BTP_BOT_STEPUP_THRESHOLD` | `100000` | 이 금액(원)을 넘으면 메신저에서 승인할 수 없다 |
 | `TELEGRAM_MODE` / `SLACK_MODE` | `polling` / `socket` | `webhook` 은 `BOT_WEBHOOK_PORT` 와 서명용 비밀이 더 필요하다 |
 | `AUDIT_HMAC_SALT` | (필수) | 감사 로그 지문용 HMAC salt (랜덤 hex) |
