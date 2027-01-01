@@ -142,6 +142,11 @@ def parse_amount(value: Any) -> int | None:
     return value
 
 
+def needs_step_up(amount: int | None, currency: str | None, threshold: int) -> bool:
+    """메신저에서 한 번 눌러 승인하기에는 큰 금액인가. 원화가 아니거나 금액을 모르면 크다고 본다."""
+    return amount is None or currency != "KRW" or amount > threshold
+
+
 @dataclass(frozen=True)
 class Mandate:
     amount: int | None

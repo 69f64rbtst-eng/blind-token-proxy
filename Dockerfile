@@ -7,11 +7,11 @@ FROM python:3.13-slim AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY blind_token_proxy ./blind_token_proxy
-RUN pip wheel --no-cache-dir --wheel-dir /wheels .
+RUN pip wheel --no-cache-dir --wheel-dir /wheels ".[slack]"
 
 FROM python:3.13-slim
 COPY --from=build /wheels /wheels
-RUN pip install --no-cache-dir --no-index --find-links /wheels blind-token-proxy \
+RUN pip install --no-cache-dir --no-index --find-links /wheels "blind-token-proxy[slack]" \
  && rm -rf /wheels \
  && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin btp \
  && install -d -o btp -g btp -m 700 /data

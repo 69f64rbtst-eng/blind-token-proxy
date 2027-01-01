@@ -397,7 +397,7 @@ def test_examples_are_valid(name):
 
 def test_no_overclaiming_words():
     banned = ("100% 차단", "100% 안전", "완벽", "완전 차단", "보증합니다", "보장합니다", "절대 유출", "unbreakable")
-    files = [p for d in ("blind_token_proxy", "docs", "examples", "scripts") for p in (ROOT / d).rglob("*.*")
+    files = [p for d in ("blind_token_proxy", "docs", "examples", "scripts", "extensions") for p in (ROOT / d).rglob("*.*")
              if p.suffix in (".py", ".md", ".json", ".env")] + [ROOT / "README.md", ROOT / "SECURITY.md"]
     found = [(p.name, w) for p in files for w in banned if w in p.read_text(encoding="utf-8")]
     assert found == []

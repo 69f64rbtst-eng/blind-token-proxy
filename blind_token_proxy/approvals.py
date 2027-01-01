@@ -125,6 +125,10 @@ class Approvals:
             (now_iso(), approval_id, now_iso(), binding.digest(row["expires_at"])),
         ).rowcount == 1
 
+    def get(self, approval_id: str) -> sqlite3.Row | None:
+        with self._db.tx() as db:
+            return db.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+
     def exists(self, approval_id: str) -> bool:
         with self._db.tx() as db:
             return db.execute(

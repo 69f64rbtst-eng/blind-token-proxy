@@ -1,12 +1,13 @@
 # 설정 예제
 
-세 폴더의 구성은 같습니다. 모든 값은 실존하지 않는 시험용입니다.
+앞의 세 폴더는 구성이 같습니다. 모든 값은 실존하지 않는 시험용입니다.
 
 | 폴더 | 쓰임 |
 |---|---|
 | `toss-payments` | 토스페이먼츠 **테스트** 키로 가상계좌 발급 |
 | `stripe-style` | 결제 의도(payment intent) 모양의 **JSON** API 를 가진 내 서버 |
 | `custom-rest` | 돈이 오가지 않는 배송 접수 같은 REST API |
+| `telegram-approval`, `slack-approval` | 휴대폰에서 승인하는 봇(폴더 안 README 참고) |
 
 1. `settings.env` 의 내용을 `.env` 에 붙입니다(`btp init` 이 만든 비밀값 아래. `ALLOWED_DOMAINS` 는 한 줄만 남깁니다).
 2. `tokens.json` 의 항목을 하나씩 등록합니다. 개인정보 값은 본인 것으로 바꿉니다.

@@ -19,10 +19,12 @@ from . import policy as rules
 from .approval_ui import create_approval_app
 from .approvals import Approvals
 from .audit import Audit
+from .bot_approvals import build_bots, create_webhook_app
 from .config import Settings, load_env
 from .control import KillSwitch
 from .crypto import Keyring
 from .db import Database
+from .extension_api import create_extension_app
 from .keys import ConfigError, get_provider
 from .limits import SpendLedger
 from .netguard import SSRFBlocked, domain_allowed, split_host_entry
@@ -177,6 +179,7 @@ def create_app(
     switch = KillSwitch(db)
     notifier = Notifier(settings.webhook_url, settings.webhook_kind, transport) if settings.webhook_url else None
     engine = ProxyEngine(settings, vault, approvals, audit, ledger, switch, notifier, transport)
+    engine.bots = build_bots(settings, approvals, engine, audit, transport)
     is_approver = _approver(settings.approver_token)
 
     def purge() -> int:
@@ -334,7 +337,7 @@ def create_app(
 
     @agent.get("/tokens")
     def agent_tokens() -> dict[str, Any]:
-        visible: list[Token] = [t for t in vault.tokens() if t.status not in ("purged", "revoked")]
+        visible: list[Token] = [t for t in vault.tokens() if t.status not in ("purged", "revoked") and not t.browser]
         return {"tokens": [t.agent_view() for t in visible]}
 
     @agent.get("/approvals/{approval_id}")
@@ -361,6 +364,8 @@ def create_app(
 
     app.include_router(admin)
     app.include_router(agent)
+    if settings.allowed_ext_id:
+        app.mount("/ext", create_extension_app(settings, vault, switch, audit, purge))
     return app
 
 
@@ -380,13 +385,20 @@ def main(env_file: str = ".env") -> None:
 
     # access 로그는 끈다. DELETE /admin/tokens/{alias} 처럼 경로에 alias 가 들어갈 수 있다.
     app = create_app(settings, key_check=key_check)
+    bots = app.state.engine.bots
+
+    def serve_beside(side: FastAPI, port: int) -> None:
+        """포트를 따로 쓰고 언제나 루프백에만 연다."""
+        beside = uvicorn.Server(uvicorn.Config(side, host="127.0.0.1", port=port, access_log=False, log_config=None))
+        threading.Thread(target=beside.run, daemon=True).start()
+
+    if settings.bot_webhooks:
+        serve_beside(create_webhook_app(settings, bots), settings.bot_webhook_port)
+    for bot in bots:
+        bot.start()
+        print(f"승인 봇: {bot.name} ({'webhook' if bot.webhook else '밖으로 나가는 연결만'})", file=sys.stderr, flush=True)
     if settings.approver_token and settings.approval_ui_port:
-        # 승인 화면은 포트를 따로 쓰고 언제나 루프백에만 연다.
-        ui = uvicorn.Server(uvicorn.Config(
-            create_approval_app(app, settings), host="127.0.0.1", port=settings.approval_ui_port,
-            access_log=False, log_config=None,
-        ))
-        threading.Thread(target=ui.run, daemon=True).start()
+        serve_beside(create_approval_app(app, settings), settings.approval_ui_port)
         print(f"승인 화면: http://127.0.0.1:{settings.approval_ui_port}/", file=sys.stderr, flush=True)
     uvicorn.run(
         app, host=settings.proxy_host, port=settings.proxy_port,

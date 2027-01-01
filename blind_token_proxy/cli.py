@@ -101,6 +101,12 @@ def init(args) -> int:
     return 0
 
 
+def pair_extension(args) -> int:
+    print("# .env 에 붙이고 프록시를 다시 켠 뒤, 확장 팝업에 EXT_PAIRING_TOKEN 값을 넣으세요.")
+    print(f"ALLOWED_EXT_ID={args.extension_id}\nEXT_PAIRING_TOKEN={secrets.token_urlsafe(32)}")
+    return 0
+
+
 def key_init(args) -> int:
     provider = _provider(args)
     if not provider.writable:
@@ -239,6 +245,8 @@ def main(argv: list[str] | None = None) -> int:
     add("serve", serve, "프록시와 승인 화면을 켠다", parents=[common])
     add("doctor", run_doctor, "설정을 점검한다(위험 항목이 있으면 종료 코드 1)", parents=[common])
     add("gen-env", gen_env, ".env 에 넣을 비밀값을 만든다").add_argument("--mode", choices=("dev", "prod"), default="prod")
+    add("pair-extension", pair_extension, "크롬 확장과 짝짓는 값을 만든다").add_argument(
+        "extension_id", help="확장 팝업에 보이는 확장 ID")
     add("pause", pause, "전체 아웃바운드를 즉시 막는다", parents=[common])
     add("resume", resume, "정지를 푼다(승인 비밀 필요)", parents=[common])
     add("revoke", revoke, "토큰 하나를 즉시 폐기한다", parents=[common]).add_argument("token", help="토큰 id 또는 alias")

@@ -137,22 +137,10 @@ def create_approval_app(proxy: FastAPI, settings: Settings) -> FastAPI:
                      + (cards or "<p>기다리는 요청이 없습니다.</p>") + refresh)
 
     def decide(data: dict[str, str], approve: bool) -> HTMLResponse:
-        approval_id, digest = data.get("id", ""), data.get("digest", "")
-        move = approvals.approve if approve else approvals.deny
-        if not digest or not move(approval_id, digest):
+        done = engine.decide(data.get("id", ""), data.get("digest", ""), approve)
+        if not done.accepted:
             return listing(data["session"], "이미 처리됐거나 만료됐거나 내용이 달라진 요청입니다.")
-        audit.log("approval_approved" if approve else "approval_denied", approval_id=approval_id)
-        if not approve:
-            engine.forget(approval_id)
-            return listing(data["session"], "거절했습니다.")
-        done = engine.run_approved(approval_id)
-        if done is None:
-            notice = "승인했습니다. 프록시가 다시 켜져 요청이 남아 있지 않으니, 에이전트에게 같은 요청을 다시 보내게 하세요."
-        elif "error" in done[1]:
-            notice = f"승인했지만 실행되지 않았거나 결과를 확인하지 못했습니다: {escape(done[1]['error'])}"
-        else:
-            notice = f"승인하고 실행했습니다. 상대 서버 응답: HTTP {done[0]}"
-        return listing(data["session"], notice)
+        return listing(data["session"], escape(done.outcome) if approve else "거절했습니다.")
 
     @app.get("/")
     def home() -> HTMLResponse:

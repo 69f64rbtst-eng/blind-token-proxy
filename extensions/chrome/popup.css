@@ -1,0 +1,17 @@
+body { width: 340px; margin: 0; padding: 14px; font: 14px/1.5 system-ui, sans-serif; color: #1b1f24; background: #fff; }
+h1 { font-size: 16px; margin: 0 0 8px; }
+h2 { font-size: 14px; margin: 0; }
+section, details { border-top: 1px solid #d9dee5; margin-top: 12px; padding-top: 12px; }
+#status { margin: 0; padding: 8px 10px; border-radius: 6px; background: #eef1f4; }
+#status.ok { background: #e3f3e5; }
+#status.bad { background: #fde7e7; }
+#passages { max-height: 220px; overflow: auto; }
+#passages p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; padding: 8px; background: #f6f7f9; border-radius: 6px; }
+code { overflow-wrap: anywhere; }
+mark { background: #ffe9a8; color: inherit; }
+.hint { color: #5b6570; font-size: 12px; margin: 4px 0; }
+.warning { color: #a12626; font-size: 12px; margin: 4px 0 0; }
+label { display: block; margin: 6px 0; }
+input[type="number"], input[type="password"] { font: inherit; width: 100%; box-sizing: border-box; padding: 6px; }
+button { font: inherit; padding: 7px 12px; border: 1px solid #aab3bd; border-radius: 6px; background: #fff; cursor: pointer; }
+button.main { background: #0b5cd6; border-color: #0b5cd6; color: #fff; }

@@ -25,6 +25,25 @@ btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000,
 | 에이전트를 다른 OS 계정이나 컨테이너에서 돌릴 수 있는 경우 | 에이전트가 같은 계정의 파일·터미널을 마음대로 쓰는 경우(키와 DB 를 직접 읽을 수 있다) |
 | 원리를 읽고 고쳐 쓸 사람 | PCI DSS 인증이나 외부 보안 감사를 받은 제품이 필요한 경우(둘 다 받지 않았다) |
 
+## v0.3.0 에서 더한 것
+
+```
+ ChatGPT·Claude 웹 ─ content.js ─ background.js ──Origin+페어링 토큰──▶ 127.0.0.1:8000/ext ─ 금고
+      (토큰만 나감)                     팝업에서만 원문 확인                                  │
+ 휴대폰 [승인]/[거절] ◀─ Telegram · Slack ◀── 프록시가 먼저 연결(여는 포트 없음) ── 승인·한도·실행(v0.2 그대로)
+```
+
+- **[크롬 확장](extensions/chrome/README.md)**: ChatGPT·Claude 에 보내기 직전 주민번호·전화·카드·계좌·이메일을 토큰으로 바꾼다. 프록시에 닿지 않으면 보내지 않는다. 원문은 확장 팝업에서만 본다.
+- **메신저 승인 봇**: [Telegram](examples/telegram-approval/)·[Slack](examples/slack-approval/)에서 한 번 눌러 승인하고 바로 실행한다. 허용한 사용자와 대화방만 되고, 10만 원(`BTP_BOT_STEPUP_THRESHOLD`)을 넘으면 컴퓨터의 승인 화면으로 보낸다.
+- 둘 다 설정하지 않으면 꺼져 있다. v0.2 의 DB 는 처음 켤 때 자동으로 올라간다(먼저 사본을 떠 두세요).
+
+**남는 한계**
+
+- **사이트 화면이 바뀌면 확장이 전송을 붙잡지 못할 수 있다.** 실제 ChatGPT·Claude 에서는 아직 시험하지 않았고, 같은 편집기를 쓴 가짜 페이지로만 확인했다.
+- **입력하는 동안의 글은 웹 페이지가 읽을 수 있다.** 확장은 전송만 바꾼다. 이름·주소·첨부 파일은 찾지 못한다.
+- **메신저 계정이나 휴대폰을 빼앗기면** 기준 금액 이하의 요청은 승인될 수 있다. 에이전트가 쓰는 브라우저에 그 메신저를 로그인해 두지 않는다.
+- **악성 확장이나 이 컴퓨터의 관리자 권한을 얻은 프로그램은 막지 못한다.**
+
 ## v0.2.0 에서 바뀐 것
 
 - **응답 2계층 방어**: 운영 모드에서는 정책의 `response_fields` 에 적은 필드만 에이전트에게 보인다. 그 위에서, 실측한 마스킹 우회 15종을 가린다.
@@ -39,10 +58,12 @@ btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000,
 
 ## 승인하는 법
 
-에이전트 요청이 `202 pending_approval` 로 멈추면 둘 중 하나로 승인한다.
+에이전트 요청이 `202 pending_approval` 로 멈추면 셋 중 하나로 승인한다.
 
 1. **승인 화면** `http://127.0.0.1:8002/` : 승인 비밀로 들어가 금액·보내는 곳·만료 시각을 보고 **[결제 승인]**. 그 자리에서 실행되고, 에이전트는 MCP `approval_status` 로 가려진 결과를 받는다.
 2. **명령** `btp approve <승인 번호>` : 승인만 한다. 에이전트가 같은 요청을 다시 보내면 한 번 실행된다.
+
+3. **메신저** : Telegram·Slack 봇의 [승인]. 승인 화면과 같은 검사를 거쳐 바로 실행된다.
 
 `WEBHOOK_URL` 을 정하면 승인 번호·수신처·금액·통화·만료 시각만 알림으로 보낸다. 링크나 주문 내용은 넣지 않으며, 알림이 실패해도 승인되지 않는다.
 
@@ -67,9 +88,9 @@ btp report --from 2026-12-01 --to 2026-12-31 --format md --out report.md   # jso
 ## Docker (리눅스)
 
 ```bash
-docker build -t blind-token-proxy:0.2.0 .
+docker build -t blind-token-proxy:0.3.0 .
 docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.2.0
+  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.3.0
 ```
 
 컨테이너 안에서도 `127.0.0.1` 에만 열리므로 `-p` 로는 닿지 않는다. 키는 `KEY_PROVIDER=vault_http` 로 받는다. 환경변수는 `docker inspect` 에 보이므로, 비밀값은 파일로 붙이고 `ADMIN_TOKEN_FILE`·`AGENT_TOKEN_FILE`·`APPROVER_TOKEN_FILE`·`AUDIT_HMAC_SALT_FILE`·`VAULT_TOKEN_FILE` 을 쓰는 편이 낫다.
@@ -279,6 +300,9 @@ blind-token-proxy/
 │   ├── approvals.py     # 승인 요청/승인/소비, request_digest
 │   ├── approval_ui.py   # 승인 화면(127.0.0.1:8002)
 │   ├── notifier.py      # 웹훅·Slack 알림
+│   ├── bot_approvals.py # Telegram·Slack 승인 봇
+│   ├── extension_api.py # 크롬 확장용 /ext 경로
+│   ├── detector.py      # 글에서 개인정보 모양 찾기
 │   ├── limits.py        # 수신처별 건당·하루·한 달 한도
 │   ├── control.py       # 비상 정지
 │   ├── audit.py         # 원문 없는 감사 로그, 해시 체인
@@ -289,6 +313,7 @@ blind-token-proxy/
 │   ├── mock_shop.py     # 가짜 쇼핑몰 (8001)
 │   ├── mcp_server.py    # stdio MCP 래퍼 (선택)
 │   └── demo.py          # 7단계 시연 + zero-leak 스캔
+├── extensions/chrome/   # 크롬 확장(Manifest V3)
 ├── docs/THREAT_MODEL.md · SECURITY.md · examples/
 ├── pyproject.toml · Dockerfile · .github/workflows/ci.yml
 ├── scripts/
@@ -305,6 +330,7 @@ blind-token-proxy/
 │   ├── test_failclosed.py
 │   ├── test_zero_leak.py
 │   ├── test_toss.py · test_keys.py · test_ops.py
+│   ├── test_bot_approvals.py · test_extension.py
 │   └── live_mcp_check.py   # 실제 stdio MCP 프로세스 연동 시험
 ├── requirements.txt
 ├── requirements-mcp.txt
@@ -334,7 +360,7 @@ python -m blind_token_proxy.demo               # 7단계 시연 + ZERO_LEAK_SCAN
 
 ### 검증 상태 (v0.1, 2026-12-29 실행)
 
-아래는 v0.1 의 기록이다. v0.2.0 으로 실제 토스 API 를 다시 부르는 시험은 아직 하지 않았다.
+아래는 v0.1 의 기록이다. v0.2.0 이후로 실제 토스 API 를 다시 부르는 시험은 아직 하지 않았다.
 
 | 항목 | 결과 |
 |---|---|
@@ -428,6 +454,12 @@ Copy-Item .env.example .env      # 메모장에서 TOSS_TEST_SECRET_KEY= 에 테
 | `APPROVAL_UI_PORT` | `8002` | 승인 화면 포트. `0` 이면 켜지 않는다 |
 | `MAX_PENDING_APPROVALS` | `20` | 동시에 기다릴 수 있는 승인 수 |
 | `WEBHOOK_URL` / `WEBHOOK_KIND` | - / `generic` | 승인 알림. `generic` 또는 `slack` |
+| `ALLOWED_EXT_ID` / `EXT_PAIRING_TOKEN` | - | 크롬 확장. `btp pair-extension <확장 ID>` 로 만든다 |
+| `EXT_TOKEN_TTL_SECONDS` | `86400` | 확장이 만든 토큰의 보관 시간 |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USER_IDS` | - | Telegram 승인 봇 |
+| `SLACK_BOT_TOKEN` / `SLACK_APP_TOKEN` / `SLACK_CHANNEL_ID` / `SLACK_ALLOWED_APPROVER_IDS` | - | Slack 승인 봇(`pip install -e ".[slack]"`) |
+| `BTP_BOT_STEPUP_THRESHOLD` | `100000` | 이 금액(원)을 넘으면 메신저에서 승인할 수 없다 |
+| `TELEGRAM_MODE` / `SLACK_MODE` | `polling` / `socket` | `webhook` 은 `BOT_WEBHOOK_PORT` 와 서명용 비밀이 더 필요하다 |
 | `AUDIT_HMAC_SALT` | (필수) | 감사 로그 지문용 HMAC salt (랜덤 hex) |
 | `DB_PATH` | `./data/blind_token_proxy.db` | 금고 SQLite 경로 |
 | `MOCK_SHOP_DB_PATH` | `./data/mock_shop.db` | 가짜 상점 SQLite 경로 |
@@ -489,7 +521,7 @@ HSM/KMS·멀티테넌시·mTLS·PCI DSS 인증·ML 기반 PII 탐지·브라우�
 
 ---
 
-## 현재 한계 (v0.2.0 — 정직하게)
+## 현재 한계 (정직하게)
 
 전체 목록은 [위협 모델](docs/THREAT_MODEL.md)에 있다.
 
@@ -518,7 +550,7 @@ HSM/KMS·멀티테넌시·mTLS·PCI DSS 인증·ML 기반 PII 탐지·브라우�
 ## 비목표 (Non-goals)
 
 - 상용 결제 토큰화/PCI DSS 제품이 **아니다**. 결제 자격증명(카드망 토큰·Stripe SPT·국내 PG)의 대체가 아니다.
-- 브라우저 자동화 세션 프록시나 브라우저 확장이 **아니다**. HTTP API 호출만 다룬다.
+- 브라우저 자동화 세션 프록시가 **아니다**. 크롬 확장은 채팅 글을 가리는 데만 쓴다.
 - 모델 자체의 프롬프트 인젝션을 막는 LLM 방화벽이 **아니다**. 모델이 무엇을 하든 토큰의 capability 밖으로 피해가 나가지 않게 하는 구조다.
 - ML 기반 개인정보 탐지기나 문서(PDF·이미지)·음성·이메일 마스킹 도구가 **아니다**. 등록된 값과 그 변형만 가린다.
 - 멀티테넌시·mTLS·KMS/HSM·레이트 리밋·대시보드·Kubernetes 배포는 범위 밖이다(실서비스 로드맵).

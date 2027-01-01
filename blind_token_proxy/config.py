@@ -58,6 +58,24 @@ class Settings:
     approval_ui_port: int = 8002  # 0 이면 승인 화면을 켜지 않는다
     webhook_url: str | None = field(default=None, repr=False)
     webhook_kind: str = "generic"
+    # 크롬 확장. 확장 ID 와 페어링 토큰을 둘 다 정해야 /ext 경로가 생긴다.
+    allowed_ext_id: str | None = None
+    ext_pairing_token: str | None = field(default=None, repr=False)
+    ext_token_ttl_seconds: int = 24 * 3600
+    # 메신저 승인 봇. 봇 토큰을 정하면 켜진다. 기본 모드는 모두 밖으로 나가는 연결만 쓴다.
+    telegram_bot_token: str | None = field(default=None, repr=False)
+    telegram_chat_id: str | None = None
+    telegram_allowed_user_ids: tuple[str, ...] = ()
+    telegram_mode: str = "polling"  # polling | webhook
+    telegram_webhook_secret: str | None = field(default=None, repr=False)
+    slack_bot_token: str | None = field(default=None, repr=False)
+    slack_app_token: str | None = field(default=None, repr=False)
+    slack_channel_id: str | None = None
+    slack_allowed_approver_ids: tuple[str, ...] = ()
+    slack_mode: str = "socket"  # socket | webhook
+    slack_signing_secret: str | None = field(default=None, repr=False)
+    btp_bot_stepup_threshold: int = 100_000  # 원. 넘으면 메신저에서 승인할 수 없다
+    bot_webhook_port: int = 0  # webhook 모드에서만. 언제나 127.0.0.1 에 연다
 
     def __post_init__(self) -> None:
         for name in ("admin_token", "agent_token"):
@@ -97,8 +115,66 @@ class Settings:
             raise ConfigError("LIMIT_UTC_OFFSET_HOURS 는 -12 에서 14 사이여야 합니다.")
         if self.proxy_host not in LOOPBACK and not self.allow_nonlocal_bind:
             raise ConfigError("PROXY_HOST 가 루프백이 아닙니다. 정말 필요하면 ALLOW_NONLOCAL_BIND=1 을 함께 쓰세요.")
+        self._check_extension()
+        self._check_bots()
         if self.btp_env == "prod":
             self._check_prod()
+
+    def _check_extension(self) -> None:
+        if (self.allowed_ext_id is None) != (self.ext_pairing_token is None):
+            raise ConfigError("ALLOWED_EXT_ID 와 EXT_PAIRING_TOKEN 은 함께 정해야 합니다.")
+        if self.allowed_ext_id is None:
+            return
+        if not re.fullmatch(r"[a-p]{32}", self.allowed_ext_id):
+            raise ConfigError("ALLOWED_EXT_ID 는 크롬 확장 ID(소문자 a~p 32자) 하나여야 합니다.")
+        if len(self.ext_pairing_token) < 32:
+            raise ConfigError("EXT_PAIRING_TOKEN 은 32자 이상이어야 합니다.")
+        if self.ext_pairing_token in (self.admin_token, self.agent_token, self.approver_token):
+            raise ConfigError("EXT_PAIRING_TOKEN 은 다른 토큰과 달라야 합니다.")
+        if not 60 <= self.ext_token_ttl_seconds <= 30 * 24 * 3600:
+            raise ConfigError("EXT_TOKEN_TTL_SECONDS 는 60초에서 30일 사이여야 합니다.")
+
+    def _check_bots(self) -> None:
+        """누가 누를 수 있는지가 빠졌거나 모드에 필요한 비밀이 없으면 기동하지 않는다."""
+        shapes = (
+            ("TELEGRAM", self.telegram_bot_token, r"\d{5,20}:[A-Za-z0-9_\-]{30,}",
+             self.telegram_chat_id, r"-?\d{1,20}", self.telegram_allowed_user_ids, r"\d{1,20}"),
+            ("SLACK", self.slack_bot_token, r"xoxb-[A-Za-z0-9\-]{10,}",
+             self.slack_channel_id, r"[CDG][A-Z0-9]{6,20}", self.slack_allowed_approver_ids, r"[UW][A-Z0-9]{6,20}"),
+        )
+        for name, token, token_shape, chat, chat_shape, users, user_shape in shapes:
+            if token is None:
+                if chat or users:
+                    raise ConfigError(f"{name}_BOT_TOKEN 없이 {name} 승인 봇 설정이 있습니다.")
+                continue
+            if not self.approver_token:
+                raise ConfigError("승인 봇을 쓰려면 APPROVER_TOKEN 이 필요합니다.")
+            if not re.fullmatch(token_shape, token):
+                raise ConfigError(f"{name}_BOT_TOKEN 의 모양이 올바르지 않습니다.")
+            if not re.fullmatch(chat_shape, chat or ""):
+                raise ConfigError(f"{name} 봇이 쓸 대화방 ID 가 없거나 모양이 올바르지 않습니다.")
+            if not users or any(not re.fullmatch(user_shape, u) for u in users):
+                raise ConfigError(f"{name} 봇에서 승인할 수 있는 사용자 ID 목록이 없거나 모양이 올바르지 않습니다.")
+        if self.telegram_mode not in ("polling", "webhook") or self.slack_mode not in ("socket", "webhook"):
+            raise ConfigError("TELEGRAM_MODE 는 polling·webhook, SLACK_MODE 는 socket·webhook 중 하나여야 합니다.")
+        if self.telegram_bot_token and self.telegram_mode == "webhook" and not re.fullmatch(
+            r"[A-Za-z0-9_\-]{32,256}", self.telegram_webhook_secret or ""
+        ):
+            raise ConfigError("TELEGRAM_MODE=webhook 에는 32자 이상의 TELEGRAM_WEBHOOK_SECRET 이 필요합니다.")
+        if self.slack_bot_token:
+            if self.slack_mode == "socket" and not re.fullmatch(r"xapp-[A-Za-z0-9\-]{10,}", self.slack_app_token or ""):
+                raise ConfigError("SLACK_MODE=socket 에는 xapp- 로 시작하는 SLACK_APP_TOKEN 이 필요합니다.")
+            if self.slack_mode == "webhook" and len(self.slack_signing_secret or "") < 16:
+                raise ConfigError("SLACK_MODE=webhook 에는 SLACK_SIGNING_SECRET 이 필요합니다.")
+        if self.bot_webhooks and not 0 < self.bot_webhook_port < 65536:
+            raise ConfigError("webhook 모드에는 BOT_WEBHOOK_PORT 가 필요합니다.")
+        if self.btp_bot_stepup_threshold < 0:
+            raise ConfigError("BTP_BOT_STEPUP_THRESHOLD 는 0 이상이어야 합니다.")
+
+    @property
+    def bot_webhooks(self) -> bool:
+        return bool(self.telegram_bot_token and self.telegram_mode == "webhook"
+                    or self.slack_bot_token and self.slack_mode == "webhook")
 
     def _check_prod(self) -> None:
         """운영에서 위험한 설정이면 기동하지 않는다."""
@@ -110,6 +186,8 @@ class Settings:
             value = getattr(self, name)
             if weak_secret(value):
                 raise ConfigError(f"{name.upper()} 이 짧거나 예시 값으로 보입니다. btp gen-env 로 새로 만드세요.")
+        if self.ext_pairing_token and weak_secret(self.ext_pairing_token):
+            raise ConfigError("EXT_PAIRING_TOKEN 이 짧거나 예시 값으로 보입니다. btp pair-extension 으로 새로 만드세요.")
         if not self.allowed_domains:
             raise ConfigError("BTP_ENV=prod 에서는 ALLOWED_DOMAINS 가 필요합니다.")
         if self.allow_local_mock:
@@ -143,15 +221,26 @@ class Settings:
             "toss_test_secret_key": read_secret(env, "TOSS_TEST_SECRET_KEY"),
             "webhook_url": read_secret(env, "WEBHOOK_URL"),
         }
+        for name in ("EXT_PAIRING_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "SLACK_BOT_TOKEN",
+                     "SLACK_APP_TOKEN", "SLACK_SIGNING_SECRET"):
+            options[name.lower()] = read_secret(env, name)
+
+        def names(value: str) -> tuple[str, ...]:
+            return tuple(x.strip() for x in value.split(",") if x.strip())
+
         for name, convert in (
             ("DB_PATH", str), ("MOCK_SHOP_DB_PATH", str), ("PROXY_HOST", str), ("PROXY_PORT", int),
             ("MOCK_SHOP_URL", str), ("ALLOW_LOCAL_MOCK", lambda v: v == "1"),
             ("REQUEST_TIMEOUT_SECONDS", float), ("CONNECT_TIMEOUT_SECONDS", float),
             ("MAX_REQUEST_BYTES", int), ("MAX_RESPONSE_BYTES", int), ("MAX_JSON_DEPTH", int),
             ("DEFAULT_TTL_SECONDS", int), ("APPROVAL_TTL_SECONDS", int), ("MAX_DENIED_ATTEMPTS", int),
-            ("ALLOWED_DOMAINS", lambda v: tuple(x.strip() for x in v.split(",") if x.strip())),
+            ("ALLOWED_DOMAINS", names),
             ("SPEND_LIMITS", parse_rules), ("LIMIT_UTC_OFFSET_HOURS", int),
             ("ALLOW_NONLOCAL_BIND", lambda v: v == "1"), ("MAX_PENDING_APPROVALS", int), ("APPROVAL_UI_PORT", int), ("WEBHOOK_KIND", str),
+            ("ALLOWED_EXT_ID", str), ("EXT_TOKEN_TTL_SECONDS", int), ("BOT_WEBHOOK_PORT", int),
+            ("TELEGRAM_CHAT_ID", str), ("TELEGRAM_ALLOWED_USER_IDS", names), ("TELEGRAM_MODE", str),
+            ("SLACK_CHANNEL_ID", str), ("SLACK_ALLOWED_APPROVER_IDS", names), ("SLACK_MODE", str),
+            ("BTP_BOT_STEPUP_THRESHOLD", int),
         ):
             if env.get(name):
                 try:

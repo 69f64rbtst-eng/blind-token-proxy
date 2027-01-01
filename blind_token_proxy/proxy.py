@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
@@ -82,6 +83,23 @@ def parse_envelope(raw: bytes, max_depth: int) -> CallEnvelope:
     return call
 
 
+@dataclass(frozen=True)
+class Decision:
+    """사람이 누른 결과. executed 는 바로 실행했을 때의 (HTTP 상태, 마스킹된 응답)."""
+
+    accepted: bool
+    executed: tuple[int, dict[str, Any]] | None = None
+
+    @property
+    def outcome(self) -> str:
+        if self.executed is None:
+            return "승인했습니다. 프록시가 다시 켜져 요청이 남아 있지 않으니, 에이전트에게 같은 요청을 다시 보내게 하세요."
+        status, payload = self.executed
+        if "error" in payload:
+            return f"승인했지만 실행되지 않았거나 결과를 확인하지 못했습니다: {payload['error']}"
+        return f"승인하고 실행했습니다. 상대 서버 응답: HTTP {status}"
+
+
 class _Context:
     """감사 로그에 남길, 원문 없는 정보만 모은다."""
 
@@ -100,6 +118,7 @@ class ProxyEngine:
         self._ledger = ledger
         self._switch = switch
         self._notifier = notifier
+        self.bots: list[Any] = []  # 승인 봇(bot_approvals). Notifier 처럼 send(notice) 를 가진다
         self._vault = vault
         self._approvals = approvals
         self._audit = audit
@@ -292,6 +311,21 @@ class ProxyEngine:
             while len(store) > _KEEP_ITEMS:
                 store.popitem(last=False)
 
+    def decide(self, approval_id: str, digest: str, approve: bool, via: str | None = None) -> Decision:
+        """사람이 본 내용(digest) 그대로일 때만 승인·거절하고, 승인이면 바로 실행한다.
+
+        승인 화면과 메신저 봇이 함께 쓴다. 누가 누를 수 있는지는 부르는 쪽이 먼저 확인한다.
+        """
+        move = self._approvals.approve if approve else self._approvals.deny
+        if not digest or not move(approval_id, digest):
+            return Decision(False)
+        self._audit.log(
+            "approval_approved" if approve else "approval_denied", approval_id=approval_id, reason_code=via)
+        if not approve:
+            self.forget(approval_id)
+            return Decision(True)
+        return Decision(True, self.run_approved(approval_id))
+
     def run_approved(self, approval_id: str) -> tuple[int, dict[str, Any]] | None:
         """승인된 요청을 보관해 둔 그대로 실행한다. 정책·한도·요청 지문을 처음부터 다시 검사한다."""
         with self._lock:
@@ -313,17 +347,16 @@ class ProxyEngine:
 
     def _notify(self, ctx, approval) -> None:
         """알림이 실패해도 승인 대기는 그대로다. 자동으로 승인하거나 실행하지 않는다."""
-        if self._notifier is None:
-            return
         notice = Notice(
             approval["id"], ctx.fields["host"], ctx.fields["amount"], ctx.fields["currency"], approval["expires_at"],
         )
-        try:
-            self._notifier.send(notice)
-            event = "notify_sent"
-        except NotifyFailed:
-            event = "notify_failed"
-        self._audit.log(event, request_id=ctx.fields["request_id"], approval_id=approval["id"])
+        for channel in ([self._notifier] if self._notifier else []) + self.bots:
+            try:
+                channel.send(notice)
+                event = "notify_sent"
+            except NotifyFailed:
+                event = "notify_failed"
+            self._audit.log(event, request_id=ctx.fields["request_id"], approval_id=approval["id"])
 
     def _send(
         self, target, method, body, query, token_headers, headers, key, secrets: list[Secret],

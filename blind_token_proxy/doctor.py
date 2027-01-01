@@ -72,7 +72,21 @@ def run(env_file: str | Path = ".env") -> Iterator[Check]:
     yield ("OK", "응답 필드", "strict") if settings.strict_response_schema else (
         "WARN", "응답 필드", "loose: 모르는 응답 필드도 에이전트에게 보입니다")
 
+    yield from _extensions(settings)
     yield from _database(settings, material)
+
+
+def _extensions(s: Settings) -> Iterator[Check]:
+    if s.allowed_ext_id:
+        yield "OK", "크롬 확장", f"확장 ID 1개만 허용, 토큰 보관 {s.ext_token_ttl_seconds // 3600}시간"
+    for name, token, mode, users in (
+        ("Telegram 봇", s.telegram_bot_token, s.telegram_mode, s.telegram_allowed_user_ids),
+        ("Slack 봇", s.slack_bot_token, s.slack_mode, s.slack_allowed_approver_ids),
+    ):
+        if token:
+            text = f"{mode}, 승인할 수 있는 사람 {len(users)}명, {s.btp_bot_stepup_threshold:,}원 넘으면 승인 화면으로"
+            yield ("WARN" if mode == "webhook" else "OK"), name, text + (
+                ". 반드시 HTTPS 리버스 프록시 뒤에 두세요" if mode == "webhook" else "")
 
 
 def _database(settings: Settings, material) -> Iterator[Check]:

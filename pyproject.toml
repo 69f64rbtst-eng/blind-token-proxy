@@ -30,8 +30,9 @@ dependencies = [
 [project.optional-dependencies]
 mcp = ["mcp>=1.2,<3"]
 keyring = ["keyring>=25,<27"]
+slack = ["websockets>=15,<18"]
 backup = ["shamir-mnemonic>=0.3,<0.4"]
-dev = ["pytest>=8", "shamir-mnemonic>=0.3,<0.4", "ruff>=0.6", "build>=1.2"]
+dev = ["pytest>=8", "websockets>=15,<18", "shamir-mnemonic>=0.3,<0.4", "ruff>=0.6", "build>=1.2"]
 
 [project.scripts]
 btp = "blind_token_proxy.cli:main"

@@ -1,4 +1,4 @@
-"""토큰 금고. 원문은 발급할 때 암호화되고, 복호화한 값은 `load_secrets` 로만 나온다."""
+"""토큰 금고. 원문은 발급할 때 암호화되고, 복호화한 값은 `reveal` 로만 나온다."""
 from __future__ import annotations
 
 import hashlib
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS tokens (
   id TEXT PRIMARY KEY,
   alias TEXT NOT NULL UNIQUE,
   mode TEXT NOT NULL CHECK(mode IN ('opaque','fpt')),
-  type TEXT NOT NULL CHECK(type IN ('addr','phone','acct','card','name','email')),
+  type TEXT NOT NULL CHECK(type IN ('addr','phone','acct','card','name','email','rrn')),
   kid TEXT NOT NULL,
   wrapped_dek BLOB,
   ciphertext BLOB,
@@ -55,16 +55,21 @@ CREATE TABLE IF NOT EXISTS executions (
 # 남겨 두면 같은 값을 다시 등록할 수도 없다.
 _SHRED = "ciphertext = NULL, alternates_enc = NULL, wrapped_dek = NULL, real_hash = 'shredded:' || id"
 
+# 크롬 확장이 채팅 글을 가리려고 만든 토큰. 보낼 곳이 하나도 없어 에이전트 호출로는 쓸 수 없고,
+# 관리자가 등록한 토큰과 같은 값이어도 서로 다른 토큰이다.
+BROWSER = "browser"
+MAX_BROWSER_TOKENS = 500
+
 HINT_FIELDS = {
     "addr": ("region", "is_remote_area"), "phone": ("last4",),
     "acct": ("bank", "last4"), "card": ("last4",),
-    "name": (), "email": (),
+    "name": (), "email": (), "rrn": (),
 }
 _SIDO = re.compile(
     r"(?:서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주"
     r"|[가-힣]{2,4}(?:특별시|광역시|특별자치시|특별자치도)|(?:경기|강원|충청[남북]|전라[남북]|경상[남북]|제주)도)"
 )
-_OPAQUE = r"tok_(?:addr|phone|acct|card|name|email)_[0-9a-f]{12}"
+_OPAQUE = r"tok_(?:addr|phone|acct|card|name|email|rrn)_[0-9a-f]{12}"
 _ANY_SHAPE = "|".join([_OPAQUE, *FPT_SHAPES.values()])
 
 
@@ -110,6 +115,10 @@ class Token:
             json.loads(r["policy_json"]), status, r["expires_at"], r["uses_left"], r["denied_count"],
         )
 
+    @property
+    def browser(self) -> bool:
+        return self.policy.get("purpose") == BROWSER
+
     def agent_view(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in
                 ("alias", "type", "mode", "hints", "status", "expires_at", "uses_left")}
@@ -129,7 +138,7 @@ def normalize(type_: str, raw: str) -> str:
     return normalize_digits(raw)
 
 
-def _check_value(type_: str, raw: str) -> None:
+def check_value(type_: str, raw: str) -> None:
     value = normalize(type_, raw)
     ok = not any(unicodedata.category(c) == "Cc" for c in raw) and {
         "addr": lambda: len(raw) >= 5 and len(re.sub(r"\W", "", raw)) >= 5,
@@ -137,6 +146,7 @@ def _check_value(type_: str, raw: str) -> None:
         # 0 뿐인 값은 응답의 온갖 숫자를 가리므로 받지 않는다
         "acct": lambda: re.fullmatch(r"[0-9]{8,16}", value) and len(value.lstrip("0")) >= 6,
         "card": lambda: re.fullmatch(r"[0-9]{12,19}", value) and value[0] != "0" and luhn_valid(value),
+        "rrn": lambda: re.fullmatch(r"[0-9]{6}[1-8][0-9]{6}", value),
         # 한 글자 이름은 응답의 온갖 글자를 가리므로 받지 않는다
         "name": lambda: re.fullmatch(r"[^\W\d_](?:[ .'·\-]?[^\W\d_]){1,49}", unicodedata.normalize("NFC", raw)),
         "email": lambda: re.fullmatch(r"[A-Za-z0-9._%+\-]{2,64}@(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}", raw),
@@ -178,6 +188,7 @@ class Vault:
         self._salt = salt.encode()
         self._max_denied = max_denied
         db.init(_SCHEMA)
+        self._widen_types()
         db.init(CONTROL_SCHEMA)
         if claim:
             with db.tx() as tx:
@@ -187,8 +198,20 @@ class Vault:
     def _set_active_kid(db: sqlite3.Connection, kid: str) -> None:
         db.execute("INSERT OR REPLACE INTO control VALUES ('active_kid', ?)", (kid,))
 
-    def _real_hash(self, type_: str, raw: str) -> str:
-        message = f"{type_}:{normalize(type_, raw)}".encode()
+    def _widen_types(self) -> None:
+        """v0.2 의 DB 는 새 종류(rrn)를 CHECK 로 막는다. CHECK 는 고칠 수 없어 표를 한 트랜잭션으로 옮긴다."""
+        with self._db.tx() as db:
+            old = db.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tokens'").fetchone()
+            if "'rrn'" in old["sql"]:
+                return
+            names = ", ".join(r["name"] for r in db.execute("PRAGMA table_info(tokens)"))
+            db.execute("ALTER TABLE tokens RENAME TO tokens_v02")
+            db.execute(_SCHEMA.split(";")[0])
+            db.execute(f"INSERT INTO tokens ({names}) SELECT {names} FROM tokens_v02")
+            db.execute("DROP TABLE tokens_v02")
+
+    def _real_hash(self, type_: str, raw: str, purpose: str = "") -> str:
+        message = f"{purpose}{type_}:{normalize(type_, raw)}".encode()
         return hmac.new(self._salt, message, hashlib.sha256).hexdigest()
 
     # ---- 발급·조회·폐기 ----
@@ -200,7 +223,7 @@ class Vault:
     ) -> Token:
         value = value.strip()
         for raw in (value, *alternates):
-            _check_value(type_, raw)
+            check_value(type_, raw)
         if mode == "fpt" and type_ not in FPT_SHAPES:
             raise VaultError(400, "FPT_UNSUPPORTED")
         if mode == "fpt" and type_ == "phone" and not re.fullmatch(r"010\d{8}", normalize_phone(value)):
@@ -215,7 +238,7 @@ class Vault:
             shown = {k: v for k, v in hints.items() if k != "last4"}  # 끝 네 자리는 관리자가 골라서 공개한 것
             if red.sanitize_json(shown) != shown:
                 raise FailClosedError("HINT_LEAK")
-        real_hash = self._real_hash(type_, value)
+        real_hash = self._real_hash(type_, value, policy.get("purpose", ""))
         token_id = "t_" + uuid.uuid4().hex
         sealed = self._keyring.seal(value, others, token_id)
 
@@ -246,6 +269,28 @@ class Vault:
             )
             row = db.execute("SELECT * FROM tokens WHERE id = ?", (token_id,)).fetchone()
         return Token.from_row(row)
+
+    def browser_token(self, type_: str, value: str, ttl_seconds: int) -> tuple[Token, bool]:
+        """채팅 글을 가릴 토큰과, 새로 만들었는지. 같은 값이 아직 살아 있으면 그 토큰을 다시 쓴다."""
+        with self._db.tx() as db:
+            row = db.execute(
+                "SELECT * FROM tokens WHERE real_hash = ? AND ciphertext IS NOT NULL AND expires_at > ?",
+                (self._real_hash(type_, value.strip(), BROWSER), now_iso()),
+            ).fetchone()
+        if row is not None:
+            return Token.from_row(row), False
+        if sum(t.browser and t.status not in ("purged", "revoked") for t in self.tokens()) >= MAX_BROWSER_TOKENS:
+            raise VaultError(429, "TOO_MANY_BROWSER_TOKENS")
+        policy = {
+            "purpose": BROWSER, "ttl_seconds": ttl_seconds, "max_uses": 1, "amountless": True, "max_amount": None,
+            "allowed_hosts": [], "allowed_path_prefixes": [], "allowed_methods": [], "allowed_fields": [],
+        }
+        return self.issue(type_, value, "opaque", policy), True
+
+    def reveal_browser(self, aliases: Iterable[str]) -> list[Secret]:
+        """브라우저 토큰만 푼다. 관리자가 등록한 토큰과 만료된 토큰은 조용히 뺀다."""
+        mine = {t.alias for t in self.tokens() if t.browser and t.status in ("active", "frozen")}
+        return self.reveal(a for a in dict.fromkeys(aliases) if a in mine)
 
     def tokens(self) -> list[Token]:
         with self._db.tx() as db:
