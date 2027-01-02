@@ -75,6 +75,8 @@ def run(env_file: str | Path = ".env") -> Iterator[Check]:
 
     yield from _extensions(settings)
     yield from _shutdown_token()
+    if settings.allowed_ext_id:
+        yield from _images(settings)
     yield from _database(settings, material)
 
 
@@ -89,6 +91,31 @@ def _extensions(s: Settings) -> Iterator[Check]:
             text = f"{mode}, 승인할 수 있는 사람 {len(users)}명, {s.btp_bot_stepup_threshold:,}원 넘으면 승인 화면으로"
             yield ("WARN" if mode == "webhook" else "OK"), name, text + (
                 ". 반드시 HTTPS 리버스 프록시 뒤에 두세요" if mode == "webhook" else "")
+
+
+def _images(s: Settings) -> Iterator[Check]:
+    from importlib.util import find_spec
+
+    from .image_model import installed_model
+    from .image_redact import ImageError, SubprocessOcr
+
+    missing = 'pip install -e ".[dev,keyring,image]"'
+    if not (find_spec("PIL") and find_spec("python_multipart")):
+        yield "WARN", "사진 가리기", f"설치되지 않았습니다. 사진은 직접 가려야 합니다. 쓰려면 {missing}"
+        return
+    try:
+        engines = SubprocessOcr(s.ocr_timeout_seconds, korean_model=installed_model()).probe()
+    except ImageError as e:
+        yield "WARN", "사진 가리기", f"글자 인식기를 확인하지 못했습니다({e.code}). 사진은 직접 가려야 합니다"
+        return
+    if s.ocr_engine != "auto":
+        engines = {k: v for k, v in engines.items() if k == s.ocr_engine}
+    if not engines:
+        yield "WARN", "사진 가리기", f"글자 인식기가 없습니다. 사진은 직접 가려야 합니다. 쓰려면 {missing}"
+    elif not any(engines.values()):
+        yield "WARN", "사진 가리기", f"{'·'.join(engines)}: 숫자·영어만 읽습니다. 한글까지 읽으려면 btp image-model"
+    else:
+        yield "OK", "사진 가리기", "·".join(f"{k}({'한글' if v else '숫자·영어'})" for k, v in sorted(engines.items()))
 
 
 def _shutdown_token() -> Iterator[Check]:

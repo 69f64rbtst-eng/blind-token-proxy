@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 import re
 import secrets
 from collections.abc import Callable
@@ -21,10 +22,13 @@ from . import detector
 from .audit import Audit
 from .config import Settings
 from .control import KillSwitch
+from .image_redact import ImageError, ImageRedactor, Ocr, SubprocessOcr, encode_meta
+from .image_model import installed_model
 from .vault import Vault, VaultError
 
 MAX_BODY = 512 * 1024
 MAX_ITEMS = 50
+MAX_IMAGES_AT_ONCE = 3  # 한 장이 메모리를 수백 MB 까지 쓸 수 있다
 
 
 class TokenizeIn(BaseModel):
@@ -47,13 +51,20 @@ class Refused(Exception):
 
 def create_extension_app(
     settings: Settings, vault: Vault, switch: KillSwitch, audit: Audit, purge: Callable[[], object],
+    ocr: Ocr | None = None,
 ) -> FastAPI:
     origin = f"chrome-extension://{settings.allowed_ext_id}"
     expected = f"Bearer {settings.ext_pairing_token}".encode()
     hosts = {f"{h}:{settings.proxy_port}" for h in ("127.0.0.1", "localhost")}
     session = secrets.token_hex(16)  # 켤 때마다 바뀐다. 비밀이 아니다
+    images = ImageRedactor(
+        ocr or SubprocessOcr(settings.ocr_timeout_seconds, settings.ocr_concurrency, settings.ocr_engine, installed_model()),
+        settings.max_image_bytes, settings.max_image_pixels,
+    )
+    working = 0
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    shared = {"Access-Control-Allow-Origin": origin, "Vary": "Origin", "Cache-Control": "no-store"}
+    shared = {"Access-Control-Allow-Origin": origin, "Vary": "Origin", "Cache-Control": "no-store",
+              "Access-Control-Expose-Headers": "X-BTP-Meta"}
 
     def refuse(status: int, code: str, headers: dict[str, str] | None = None) -> JSONResponse:
         return JSONResponse({"error": code}, status, headers)
@@ -76,6 +87,8 @@ def create_extension_app(
             return response
         except Refused as e:
             return refuse(e.status, e.code, shared)
+        except ImageError as e:
+            return refuse(e.status, e.code, shared)
         except VaultError as e:
             return refuse(e.status, e.code, shared)
         except Exception:
@@ -91,6 +104,50 @@ def create_extension_app(
             return model.model_validate_json(bytes(raw))
         except ValidationError:  # 예외가 입력값을 품고 있어 고리를 끊는다
             raise Refused(400, "BAD_REQUEST") from None
+
+    async def read_image(request: Request) -> bytes:
+        """multipart 의 image 칸 하나. 프레임워크의 해석기는 1MB 가 넘으면 임시 파일에 쓰므로 메모리에서만 직접 읽는다."""
+        try:
+            from python_multipart.multipart import MultipartParser, parse_options_header
+        except ImportError:
+            raise Refused(503, "IMAGE_NOT_INSTALLED") from None
+        logging.getLogger("python_multipart").disabled = True
+        kind, options = parse_options_header(request.headers.get("content-type", ""))
+        if kind != b"multipart/form-data" or not options.get(b"boundary"):
+            raise Refused(415, "UNSUPPORTED_MEDIA_TYPE")
+        limit = images.max_bytes + 4096
+        length = request.headers.get("content-length", "")
+        if length.isdecimal() and int(length) > limit:  # 읽기 전에 막는다. 길이를 속여도 아래에서 다시 센다
+            raise Refused(413, "TOO_LARGE")
+        data, headers, name, done = bytearray(), [], bytearray(), []
+
+        def value(chunk: bytes, start: int, end: int) -> None:
+            headers[-1][bytes(name).lower()] = headers[-1].get(bytes(name).lower(), b"") + chunk[start:end]
+
+        parser = MultipartParser(options[b"boundary"], {
+            "on_part_begin": lambda: headers.append({}),
+            "on_header_begin": name.clear,
+            "on_header_field": lambda c, s, e: name.extend(c[s:e]),
+            "on_header_value": value,
+            "on_part_data": lambda c, s, e: data.extend(c[s:e]),
+            "on_end": lambda: done.append(True),
+        })
+        total = 0
+        try:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > limit:
+                    raise Refused(413, "TOO_LARGE")
+                parser.write(chunk)
+            parser.finalize()
+            field = parse_options_header(headers[0].get(b"content-disposition", b""))[1].get(b"name") if len(headers) == 1 else None
+        except Refused:
+            raise
+        except Exception:  # 해석기의 예외에는 본문 조각이 들어 있다
+            raise Refused(400, "BAD_REQUEST") from None
+        if field != b"image" or not done or not data:
+            raise Refused(400, "BAD_REQUEST")
+        return bytes(data)
 
     def ready() -> None:
         if switch.paused:
@@ -150,5 +207,22 @@ def create_extension_app(
     @app.post("/restore")
     async def restore_text(request: Request) -> dict[str, Any]:
         return await run_in_threadpool(restore, (await read(request, RestoreIn)).aliases)
+
+    @app.post("/redact-image")
+    async def redact_image(request: Request) -> Response:
+        nonlocal working
+        await run_in_threadpool(ready)
+        if working >= MAX_IMAGES_AT_ONCE:
+            raise Refused(503, "OCR_BUSY")
+        working += 1
+        try:
+            png, meta = await run_in_threadpool(images.redact, await read_image(request))
+        except (Refused, ImageError) as e:
+            await run_in_threadpool(audit.log, "image_refused", reason_code=e.code, status_code=e.status)
+            raise
+        finally:
+            working -= 1
+        await run_in_threadpool(audit.log, "image_redacted", status_code=200, substitutions=len(meta["boxes"]))
+        return Response(png, media_type="image/png", headers={"X-BTP-Meta": encode_meta(meta)})
 
     return app

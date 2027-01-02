@@ -77,6 +77,12 @@ class Settings:
     btp_bot_stepup_threshold: int = 100_000  # 원. 넘으면 메신저에서 승인할 수 없다
     idle_timeout_minutes: int = 0  # 이만큼 쓰지 않으면 스스로 종료한다. 0 이면 끄지 않는다
     payment_drain_seconds: int = 30  # 종료할 때 결제·변경 요청을 기다리는 시간
+    # 사진 가리기. 받는 크기와 글자 인식 자식 프로그램의 제한
+    max_image_bytes: int = 10 * 1024 * 1024
+    max_image_pixels: int = 25_000_000
+    ocr_engine: str = "auto"  # auto(깔린 것 모두) | rapidocr | tesseract
+    ocr_timeout_seconds: int = 20
+    ocr_concurrency: int = 1
     bot_webhook_port: int = 0  # webhook 모드에서만. 언제나 127.0.0.1 에 연다
 
     def __post_init__(self) -> None:
@@ -121,6 +127,15 @@ class Settings:
             raise ConfigError("IDLE_TIMEOUT_MINUTES 는 0 이상의 정수여야 합니다.")
         if type(self.payment_drain_seconds) is not int or not 5 <= self.payment_drain_seconds <= 600:
             raise ConfigError("PAYMENT_DRAIN_SECONDS 는 5 에서 600 사이의 정수여야 합니다.")
+        for name, low, high in (
+            ("max_image_bytes", 1024, 30 * 1024 * 1024), ("max_image_pixels", 10_000, 50_000_000),
+            ("ocr_timeout_seconds", 1, 24),  # 크롬은 30초 넘게 답이 없는 요청을 끊는다
+            ("ocr_concurrency", 1, 2),
+        ):
+            if type(getattr(self, name)) is not int or not low <= getattr(self, name) <= high:
+                raise ConfigError(f"{name.upper()} 는 {low} 에서 {high} 사이의 정수여야 합니다.")
+        if self.ocr_engine not in ("auto", "rapidocr", "tesseract"):
+            raise ConfigError("OCR_ENGINE 은 auto, rapidocr, tesseract 중 하나여야 합니다.")
         self._check_extension()
         self._check_bots()
         if self.btp_env == "prod":
@@ -247,7 +262,8 @@ class Settings:
             ("TELEGRAM_CHAT_ID", str), ("TELEGRAM_ALLOWED_USER_IDS", names), ("TELEGRAM_MODE", str),
             ("SLACK_CHANNEL_ID", str), ("SLACK_ALLOWED_APPROVER_IDS", names), ("SLACK_MODE", str),
             ("BTP_BOT_STEPUP_THRESHOLD", int), ("IDLE_TIMEOUT_MINUTES", _whole),
-            ("PAYMENT_DRAIN_SECONDS", _whole),
+            ("PAYMENT_DRAIN_SECONDS", _whole), ("MAX_IMAGE_BYTES", int), ("MAX_IMAGE_PIXELS", int), ("OCR_ENGINE", str),
+            ("OCR_TIMEOUT_SECONDS", _whole), ("OCR_CONCURRENCY", _whole),
         ):
             if env.get(name):
                 try:

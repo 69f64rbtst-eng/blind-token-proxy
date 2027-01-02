@@ -460,7 +460,7 @@ def test_extension_sources_keep_secrets_in_background():
         assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|importScripts", text), name
         assert not re.search(r"https?://(?!127\.0\.0\.1|chatgpt\.com|claude\.ai)", text), name
         assert "console." not in text, name
-    for name in ("content.js", "popup.js"):  # 저장소와 네트워크는 background.js 만 만진다
+    for name in ("content.js", "popup.js", "image_redact.js", "bytes.js"):  # 저장소와 네트워크는 background.js 만 만진다
         assert not re.search(r"chrome\.storage|fetch\(|XMLHttpRequest|Authorization|127\.0\.0\.1:", source[name]), name
     assert 'accessLevel: "TRUSTED_CONTEXTS"' in source["background.js"]
     assert "domRestore: false" in source["background.js"] and 'mode: "closed"' in source["content.js"]

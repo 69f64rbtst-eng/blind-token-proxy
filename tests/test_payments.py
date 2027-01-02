@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,8 @@ from blind_token_proxy.approvals import AlreadySent, Payment, Payments
 from blind_token_proxy.config import Settings
 from blind_token_proxy.db import Database
 
+# Windows 11 실측에서 프로세스를 끝내고 확인하는 데 3~5초가 더 걸렸다. 기다리는 아래 한계와 나머지 확인은 그대로다.
+SLOW_STOP = 10 if sys.platform == "win32" else 0
 WARNING = "결과 미확인 결제 1건 — 결제사 확인 전 재결제 금지"
 
 
@@ -478,14 +481,14 @@ def test_stop_during_outbound_call(controller, repo, method, delay, drain, outco
             assert refused == 503  # 기다리는 동안 새 요청은 받지 않는다
             stopped, took = stop.result(), time.monotonic() - began
             if outcome == "finished":
-                assert call.result().json()["status"] == 201 and 5.5 < took < 11
+                assert call.result().json()["status"] == 201 and 5.5 < took < 11 + SLOW_STOP
             else:
                 try:  # 성공했다고 답하지만 않으면 된다
                     assert call.result().status_code >= 500
                 except httpx.HTTPError:
                     pass
                 low = 4.5 if outcome == "cut" else 6.5
-                assert low < took < low + 5
+                assert low < took < low + 5 + SLOW_STOP
         assert stopped["ok"] and native_host.create_time(first["pid"]) is None and hits == [method]
         log = native_host._paths()["log"].read_text(encoding="utf-8")
         assert f"끝내지 못한 요청 {0 if outcome == 'finished' else 1}개" in log

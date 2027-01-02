@@ -19,6 +19,7 @@ from .config import Settings, load_env
 from .control import KillSwitch
 from .crypto import Keyring
 from .db import Database
+from .image_model import install_model
 from .keys import ConfigError, KeyMaterial, KeyMissing, KeyProvider, get_provider
 from .redactor import FailClosedError
 from .vault import Vault, rotate_key
@@ -100,6 +101,12 @@ def init(args) -> int:
     print(f"{path.name} 을(를) 만들었습니다. 마스터 키: {'전에 만든 것을 씁니다' if existing else '새로 만들었습니다'}.")
     print(f"허용 도메인: {args.domain}\n승인 비밀은 {path.name} 의 APPROVER_TOKEN 입니다. 에이전트에게는 AGENT_TOKEN 만 주세요.")
     print("이어서 btp key split 으로 키를 백업하세요.")
+    return 0
+
+
+def image_model(args) -> int:
+    path = install_model(args.file)
+    print(f"한국어 글자 모델을 넣었습니다: {path}\n서버를 껐다 켜면 씁니다.")
     return 0
 
 
@@ -296,6 +303,8 @@ def main(argv: list[str] | None = None) -> int:
     add("gen-env", gen_env, ".env 에 넣을 비밀값을 만든다").add_argument("--mode", choices=("dev", "prod"), default="prod")
     add("pair-extension", pair_extension, "크롬 확장과 짝짓는 값을 만든다").add_argument(
         "extension_id", help="확장 팝업에 보이는 확장 ID")
+    add("image-model", image_model, "사진의 한글을 읽는 모델을 받는다(사진은 나가지 않는다)").add_argument(
+        "--file", type=Path, help="다른 곳에서 받은 모델 파일")
     native = commands.add_parser("native-host", help="크롬 확장의 서버 ON/OFF 스위치").add_subparsers(
         dest="native_command", required=True)
     add("install", native_install, "크롬에 등록한다(관리자 권한 불필요)", native).add_argument(

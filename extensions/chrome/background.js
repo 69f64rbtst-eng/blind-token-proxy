@@ -1,10 +1,12 @@
 // 프록시와 말하는 유일한 곳. 페어링 토큰은 여기서만 읽고, 어떤 답에도 넣지 않는다.
-"use strict";
+import "./bytes.js";
+
 
 const SITES = ["https://chatgpt.com", "https://claude.ai"];
 const ALIAS = /^tok_[a-z]+_[0-9a-f]{12}$/;
 const NATIVE_HOST = "com.blindtokenproxy.host";
 const POPUP = chrome.runtime.getURL("popup.html");
+const IMAGE_PAGE = chrome.runtime.getURL("image_redact.html");
 
 // 기본값으로는 콘텐츠 스크립트도 storage.local 을 읽을 수 있다. 그 길을 먼저 막는다.
 const locked = chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
@@ -135,11 +137,91 @@ const FROM_PAGE = {
     exceptions.delete(tabId);
     return {};
   },
+  // 사진은 여기로 오지 않는다. 어느 탭의 일인지만 적어 두고, 사진은 확인 창이 그 탭에서 직접 가져간다.
+  async openImages({ job }, tabId, { origin, frameId }) {
+    if (typeof job !== "string" || !/^[0-9a-f-]{36}$/.test(job)) throw new Failure("BAD_REQUEST");
+    const now = Date.now();
+    for (const [id, old] of jobs) if (now - old.createdAt > JOB_TTL) jobs.delete(id);
+    jobs.set(job, { job_id: job, tabId, frameId, origin, createdAt: now });
+    try {
+      await chrome.windows.create({ url: `${IMAGE_PAGE}#${job}`, type: "popup", width: 980, height: 860 });
+    } catch {
+      jobs.delete(job);
+      throw new Failure("WINDOW_FAILED");
+    }
+    return {};
+  },
   async restoreInPage({ aliases }) {
     if (!(await settings()).domRestore) throw new Failure("DOM_RESTORE_OFF");
     return { values: await restore(aliases) };
   },
 };
+
+// ---- 사진 ----
+
+const JOB_TTL = 10 * 60 * 1000;
+const jobs = new Map(); // job_id → { job_id, tabId, frameId, origin, createdAt }. 사진은 없다
+
+// 사진 확인 창만 부를 수 있는 것. 한 번 가져가면 지운다.
+const FROM_IMAGE_PAGE = {
+  async claimJob({ job }) {
+    const found = jobs.get(job);
+    jobs.delete(job);
+    if (!found || Date.now() - found.createdAt > JOB_TTL) throw new Failure("JOB_EXPIRED");
+    return { job: found };
+  },
+};
+
+function readMeta(header) {
+  const meta = JSON.parse(atob((header ?? "").replaceAll("-", "+").replaceAll("_", "/")));
+  const whole = (n) => Number.isInteger(n) && n >= 0;
+  const valid = whole(meta.width) && whole(meta.height) && meta.metadata_removed === true && meta.ocr?.status === "ok" &&
+    Array.isArray(meta.boxes) && meta.boxes.every((b) =>
+      [b.x, b.y, b.w, b.h].every(whole) && /^[a-z]{1,10}$/.test(b.type) && typeof b.locked === "boolean");
+  if (!valid) throw new Failure("BAD_RESPONSE");
+  return { width: meta.width, height: meta.height, korean: meta.ocr.korean === true, reduced: meta.ocr.reduced === true,
+    boxes: meta.boxes.map(({ x, y, w, h, type, locked }) => ({ x, y, w, h, type, locked })) };
+}
+
+async function redactImage(bytes) {
+  const { port, token } = await settings();
+  if (!token) throw new Failure("NOT_PAIRED");
+  const form = new FormData();
+  form.append("image", new Blob([bytes]), "image");
+  let response;
+  try {
+    response = await fetch(`http://127.0.0.1:${port}/ext/redact-image`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}` }, body: form,
+      credentials: "omit", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(29500),
+    });
+    if (response.ok && response.headers.get("content-type") === "image/png") {
+      return { meta: readMeta(response.headers.get("x-btp-meta")), png: new Uint8Array(await response.arrayBuffer()) };
+    }
+    const code = (await response.json())?.error;
+    throw new Failure(typeof code === "string" && /^[A-Z_]{1,40}$/.test(code) ? code : "OFFLINE");
+  } catch (e) {
+    throw e instanceof Failure ? e : new Failure("OFFLINE");
+  }
+}
+
+// 확인 창이 사진 한 장을 보내면 프록시에 묻고 돌려준다. 바이트는 이 함수 안에만 있다.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.sender?.id !== chrome.runtime.id || port.sender.url?.split("#")[0] !== IMAGE_PAGE || port.name !== "redact") {
+    return port.disconnect();
+  }
+  const collect = btpBytes.collector();
+  port.onMessage.addListener(async (message) => {
+    if (message.ping) return; // 이 서비스 워커가 기다리는 동안 꺼지지 않게 한다
+    try {
+      const bytes = collect(message);
+      if (!bytes) return;
+      const { meta, png } = await redactImage(bytes);
+      btpBytes.send(port, png, { meta });
+    } catch (e) {
+      try { port.postMessage({ error: e instanceof Failure ? e.message : "INTERNAL_ERROR" }); } catch { /* 창이 닫혔다 */ }
+    }
+  });
+});
 
 // 팝업만 부를 수 있는 것.
 const FROM_POPUP = {
@@ -176,10 +258,11 @@ const FROM_POPUP = {
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id || typeof message?.kind !== "string") return false;
   const fromPopup = sender.url === POPUP;
-  const fromPage = !fromPopup && sender.tab && sender.frameId === 0 && SITES.includes(sender.origin);
-  const table = fromPopup ? FROM_POPUP : fromPage ? FROM_PAGE : {};
+  const fromImages = sender.url?.split("#")[0] === IMAGE_PAGE;
+  const fromPage = !fromPopup && !fromImages && sender.tab && sender.frameId === 0 && SITES.includes(sender.origin);
+  const table = fromPopup ? FROM_POPUP : fromImages ? FROM_IMAGE_PAGE : fromPage ? FROM_PAGE : {};
   if (!Object.hasOwn(table, message.kind)) return false;
-  table[message.kind](message, sender.tab?.id).then(
+  table[message.kind](message, sender.tab?.id, sender).then(
     (result) => reply({ ok: true, ...result }),
     (e) => reply({ ok: false, code: e instanceof Failure ? e.message : "INTERNAL_ERROR" }),
   );

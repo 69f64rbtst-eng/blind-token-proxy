@@ -195,6 +195,137 @@
     if (event.target instanceof Element) guard(event, [...event.target.querySelectorAll(EDITABLE)].find(visible));
   }, true);
 
+  // ---- 사진: 첨부를 붙잡아 확인 창에서 가린 것만 돌려받는다 ----
+
+  const IMAGE_NAME = /\.(png|jpe?g|jfif|webp|gif|bmp|heic|heif|avif|tiff?|svg|ico)$/i;
+  const DOCUMENT_WARNING = "현재 v0.4.0은 이미지만 검사합니다. 문서는 자동 보호되지 않습니다.";
+  const MAX_FILES = 10;
+  const MAX_FILE = 30 * 1024 * 1024;
+  const JOB_TTL = 10 * 60 * 1000;
+  const passed = new WeakSet(); // 우리가 다시 일으킨 사건. 이것만 그대로 지나간다
+  const jobs = new Map(); // job_id → { files, kind, target, path }
+
+  const isImage = (file) => file.type.startsWith("image/") || IMAGE_NAME.test(file.name);
+
+  // 붙잡았으면 true. 사진이 하나라도 있으면 함께 고른 문서까지 모두 붙잡아 두었다가 같은 순서로 첨부한다.
+  function takeImages(event, list, kind, target) {
+    const files = [...(list ?? [])];
+    if (!files.length) return false;
+    const images = files.filter(isImage).length;
+    if (images < files.length) say(DOCUMENT_WARNING, true);
+    if (!images) return false;
+    stop(event);
+    if (files.length > MAX_FILES) {
+      say(`한 번에 ${MAX_FILES}개까지만 첨부할 수 있습니다. 나눠서 올리세요.`, true);
+      return true;
+    }
+    const job = crypto.randomUUID();
+    jobs.set(job, { files, kind, target, path: location.pathname });
+    setTimeout(() => jobs.delete(job), JOB_TTL);
+    ask({ kind: "openImages", job }).then((result) => {
+      if (result.ok) return images < files.length || say(`사진 ${images}장을 확인 창에서 가린 뒤 첨부하세요.`);
+      jobs.delete(job);
+      say(`사진을 첨부하지 않았습니다. ${WHY[result.code] ?? "확인 창을 열지 못했습니다."}`, true);
+    });
+    return true;
+  }
+
+  const fileInput = (event) => {
+    const input = event.composedPath()[0];
+    return !passed.has(event) && input instanceof HTMLInputElement && input.type === "file" ? input : null;
+  };
+
+  // 파일을 고르면 input 이 먼저, change 가 다음에 온다. 둘 다 막고 change 에서 한 번만 다룬다.
+  addEventListener("input", (event) => {
+    if (fileInput(event) && [...event.composedPath()[0].files].some(isImage)) event.stopImmediatePropagation();
+  }, true);
+
+  addEventListener("change", (event) => {
+    const input = fileInput(event);
+    if (input && takeImages(event, input.files, "change", input)) input.value = "";
+  }, true);
+
+  addEventListener("paste", (event) => {
+    if (passed.has(event)) return;
+    const target = event.composedPath()[0];
+    const text = event.clipboardData?.getData("text/plain");
+    if (!takeImages(event, event.clipboardData?.files, "paste", target) || !text) return;
+    // 글과 사진이 함께 왔다. 글은 입력창에 넣어 두면 보낼 때 늘 하던 대로 토큰으로 바뀐다.
+    const editor = editorOf(target) ?? mainEditor();
+    if (!editor) return;
+    if (editorOf(target) !== editor) editor.focus();
+    document.execCommand("insertText", false, text);
+  }, true);
+
+  addEventListener("drop", (event) => {
+    if (passed.has(event)) return;
+    const target = event.composedPath()[0];
+    if (takeImages(event, event.dataTransfer?.files, "drop", target)) {
+      target.dispatchEvent(new DragEvent("dragleave", { bubbles: true })); // 페이지가 띄운 '여기에 놓으세요' 화면을 거두게 한다
+    }
+  }, true);
+
+  function attach({ kind, target, path }, files) {
+    if (location.pathname !== path) return false;
+    const data = new DataTransfer();
+    for (const file of files) data.items.add(file);
+    const again = (at, event) => {
+      passed.add(event);
+      return !at.dispatchEvent(event); // 페이지가 받아 처리했으면 기본 동작을 막는다
+    };
+    const at = target.isConnected ? target : mainEditor();
+    const init = { bubbles: true, cancelable: true, composed: true };
+    if (kind === "paste" && at && again(at, new ClipboardEvent("paste", { ...init, clipboardData: data }))) return true;
+    if (kind === "drop" && at && again(at, new DragEvent("drop", { ...init, dataTransfer: data }))) return true;
+    const input = kind === "change" && target.isConnected ? target
+      : [...document.querySelectorAll("input[type='file']")].find((i) => !i.accept || /image|png/i.test(i.accept));
+    if (!input || input.disabled || (files.length > 1 && !input.multiple)) return false;
+    input.files = data.files;
+    again(input, new Event("input", init));
+    again(input, new Event("change", init));
+    return true;
+  }
+
+  // 확인 창이 이 탭에 직접 이어 사진을 가져가고, 가린 사진을 돌려준다.
+  chrome.runtime.onConnect.addListener((port) => {
+    const id = port.name.replace(/^btp-image:/, "");
+    const job = jobs.get(id);
+    const fromUs = port.sender?.id === chrome.runtime.id && port.sender.url?.split("#")[0] === chrome.runtime.getURL("image_redact.html");
+    if (!fromUs || !job) return port.disconnect();
+    jobs.delete(id); // 한 번만 내준다
+    const images = job.files.filter(isImage);
+    port.postMessage({ total: images.length });
+    (async () => {
+      for (const file of images) {
+        try {
+          if (file.size > MAX_FILE) throw new Error("TOO_LARGE");
+          btpBytes.send(port, new Uint8Array(await file.arrayBuffer()));
+        } catch (e) {
+          port.postMessage({ error: e.message === "TOO_LARGE" ? "TOO_LARGE" : "UNREADABLE_IMAGE" });
+        }
+      }
+      // 여기서는 사진을 더 쥐고 있지 않는다. 문서는 첨부할 때까지 둔다.
+      images.length = 0;
+      job.files = job.files.map((file) => isImage(file) ? null : file);
+    })().catch(() => {}); // 보내는 사이 창이 닫혔다
+    const collect = btpBytes.collector();
+    const masked = new Map();
+    port.onMessage.addListener((message) => {
+      if (!message.attach) {
+        const bytes = collect(message);
+        if (bytes) masked.set(message.index, new File([bytes], `masked-${message.index + 1}.png`, { type: "image/png" }));
+        return;
+      }
+      let index = 0;
+      const files = job.files.map((file) => file ?? masked.get(index++)).filter(Boolean);
+      const attached = masked.size > 0 && attach(job, files);
+      masked.clear();
+      if (attached) say("가린 사진을 첨부했습니다.");
+      port.postMessage({ attached });
+    });
+    port.onDisconnect.addListener(() => { job.files = []; masked.clear(); });
+  });
+
   // ---- 애매한 번호: 이 값이 든 글에서만 한 번 묻는다 ----
 
   let question = null;

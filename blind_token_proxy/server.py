@@ -26,6 +26,7 @@ from .control import KillSwitch
 from .crypto import Keyring
 from .db import Database
 from .extension_api import create_extension_app
+from .image_redact import Ocr
 from .keys import ConfigError, get_provider
 from .lifecycle import SHUTDOWN_PATH, Gate
 from .limits import SpendLedger
@@ -169,8 +170,9 @@ def _approver(expected: str | None):
 def create_app(
     settings: Settings, transport: httpx.BaseTransport | None = None,
     key_check: Callable[[], object] | None = None, shutdown_token: str | None = None,
+    ocr: Ocr | None = None,
 ) -> FastAPI:
-    """transport 는 테스트에서 외부 전송을 바꿔 끼울 때만 쓴다. key_check 는 /readyz 가 부른다."""
+    """transport 와 ocr 은 테스트에서 외부 전송과 글자 인식을 바꿔 끼울 때만 쓴다. key_check 는 /readyz 가 부른다."""
     db = Database(settings.db_path)
     vault = Vault(
         db, Keyring(settings.master_keys, settings.active_kid), settings.audit_hmac_salt,
@@ -388,7 +390,7 @@ def create_app(
     app.include_router(admin)
     app.include_router(agent)
     if settings.allowed_ext_id:
-        app.mount("/ext", create_extension_app(settings, vault, switch, audit, purge))
+        app.mount("/ext", create_extension_app(settings, vault, switch, audit, purge, ocr))
     app.add_middleware(Gate, lifecycle=lifecycle)  # 마지막에 더한 것이 가장 바깥이다
     return app
 

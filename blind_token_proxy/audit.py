@@ -39,6 +39,7 @@ EVENTS = frozenset({
     "approval_requested", "approval_approved", "approval_denied", "approval_refused",
     "notify_sent", "notify_failed", "proxy_paused", "proxy_resumed", "keys_rotated", "browser_restored",
     "payment_unknown", "payment_confirmed", "payment_released",
+    "image_redacted", "image_refused",
 })
 _SHAPES: dict[str, str | None] = {  # None = 정수
     "token_fp": r"[0-9a-f]{16}(?:,[0-9a-f]{16})*",

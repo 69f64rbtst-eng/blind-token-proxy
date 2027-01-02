@@ -25,6 +25,23 @@ btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000,
 | 에이전트를 다른 OS 계정이나 컨테이너에서 돌릴 수 있는 경우 | 에이전트가 같은 계정의 파일·터미널을 마음대로 쓰는 경우(키와 DB 를 직접 읽을 수 있다) |
 | 원리를 읽고 고쳐 쓸 사람 | PCI DSS 인증이나 외부 보안 감사를 받은 제품이 필요한 경우(둘 다 받지 않았다) |
 
+## v0.4.0 에서 더한 것
+
+- **사진 가리기**: ChatGPT·Claude 에 사진을 고르거나 붙여넣거나 끌어다 놓으면 확장이 붙잡아 **별도 확장 창**에서 보여 준다. 이 PC 안에서 전화·주민번호·카드·계좌·이메일을 찾아 검은 상자(#111111)를 픽셀에 칠하고, 사람이 확인한 뒤 새로 만든 PNG 만 첨부한다.
+- **메타데이터 제거**: 위치·촬영 정보, 내장 썸네일, 색 프로필, 설명 글, 투명한 곳 아래 숨은 픽셀까지 나가지 않는다. 출력 PNG 에는 `IHDR`·`IDAT`·`IEND` 만 있다.
+- **못 읽으면 막는다**: 인식기가 없거나 시간이 넘거나 서버가 꺼져 있으면 첨부하지 않고, 직접 가리는 화면으로 바뀐다.
+- **문서는 보호하지 않는다**: PDF·Word 같은 파일은 경고만 하고 그대로 지나간다.
+
+```bash
+pip install -e ".[dev,keyring,image]"   # rapidocr: 숫자·영어
+btp image-model                         # 한글까지 읽는 모델(약 13MB)을 한 번 받는다. 사진은 나가지 않는다
+btp doctor                              # '사진 가리기' 줄에서 무엇을 읽을 수 있는지 확인
+```
+
+한글 모델 대신 [Tesseract](https://github.com/tesseract-ocr/tesseract) 에 한국어(`kor`) 자료를 깔아도 된다. 둘 다 있으면 둘 다 돌려 찾은 곳을 합친다. 한글을 못 읽어도 숫자로 된 번호는 찾지만, `계좌` 같은 말이 가까이 있는지는 알 수 없다. 한글 모델은 받는 것이 좋다: 잡음이 많은 시험 사진의 전화번호 18개를 한글 모델은 모두, 기본 모델은 16개 덮었다(가짜 번호로 만든 사진). 큰 사진(600만 화소 초과)은 줄여서 읽고 화면에 알린다.
+
+놓칠 수 있는 것: 손글씨, 얼굴, QR·바코드, 90° 회전, 흐리거나 잡음이 많은 글씨, 이름, 주소, 두 줄에 나뉜 번호. **첨부하기 전에 직접 봐야 한다.**
+
 ## v0.3.3 에서 바뀐 것
 
 - **결제 원장**: GET 이 아닌 요청은 보내기 직전에 `PENDING` 으로 디스크에 남긴다. 답을 끝까지 받지 못하거나(타임아웃·끊김·강제 종료) 5xx·408 이면 `UNKNOWN`(결과 미확인)이 된다. 실패로 적지 않고, 다시 보내지도 않는다.
@@ -109,9 +126,9 @@ btp report --from 2026-12-01 --to 2026-12-31 --format md --out report.md   # jso
 ## Docker (리눅스)
 
 ```bash
-docker build -t blind-token-proxy:0.3.3 .
+docker build -t blind-token-proxy:0.4.0 .
 docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.3.3
+  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.4.0
 ```
 
 컨테이너 안에서도 `127.0.0.1` 에만 열리므로 `-p` 로는 닿지 않는다. 키는 `KEY_PROVIDER=vault_http` 로 받는다. 환경변수는 `docker inspect` 에 보이므로, 비밀값은 파일로 붙이고 `ADMIN_TOKEN_FILE`·`AGENT_TOKEN_FILE`·`APPROVER_TOKEN_FILE`·`AUDIT_HMAC_SALT_FILE`·`VAULT_TOKEN_FILE` 을 쓰는 편이 낫다.
@@ -323,6 +340,9 @@ blind-token-proxy/
 │   ├── notifier.py      # 웹훅·Slack 알림
 │   ├── bot_approvals.py # Telegram·Slack 승인 봇
 │   ├── extension_api.py # 크롬 확장용 /ext 경로
+│   ├── image_redact.py  # 사진 검사·가리기·메타데이터 제거
+│   ├── ocr_worker.py    # 글자 인식 자식 프로그램
+│   ├── image_model.py   # btp image-model
 │   ├── native_host.py   # 확장의 서버 스위치(Native Messaging)
 │   ├── lifecycle.py     # 정상 종료·유휴 자동 종료
 │   ├── detector.py      # 글에서 개인정보 모양 찾기
@@ -354,7 +374,7 @@ blind-token-proxy/
 │   ├── test_zero_leak.py
 │   ├── test_toss.py · test_keys.py · test_ops.py
 │   ├── test_bot_approvals.py · test_extension.py · test_native_host.py · test_lifecycle.py
-│   ├── test_payments.py
+│   ├── test_payments.py · test_image_redact.py
 │   └── live_mcp_check.py   # 실제 stdio MCP 프로세스 연동 시험
 ├── requirements.txt
 ├── requirements-mcp.txt
@@ -484,6 +504,9 @@ Copy-Item .env.example .env      # 메모장에서 TOSS_TEST_SECRET_KEY= 에 테
 | `SLACK_BOT_TOKEN` / `SLACK_APP_TOKEN` / `SLACK_CHANNEL_ID` / `SLACK_ALLOWED_APPROVER_IDS` | - | Slack 승인 봇(`pip install -e ".[slack]"`) |
 | `IDLE_TIMEOUT_MINUTES` | `0` | 이만큼(분) 요청도 승인 대기도 없으면 스스로 종료한다. `0` 이면 끄지 않는다. 음수나 정수가 아닌 값이면 켜지지 않는다 |
 | `PAYMENT_DRAIN_SECONDS` | `30` | 종료할 때 결제·변경 요청(GET 이 아닌 것)을 기다리는 시간(초). 5~600 |
+| `MAX_IMAGE_BYTES` / `MAX_IMAGE_PIXELS` | `10485760` / `25000000` | 받는 사진의 파일 크기(최대 30MB)와 화소 수(최대 5천만) |
+| `OCR_ENGINE` | `auto` | `auto`(깔린 것 모두) · `rapidocr` · `tesseract` |
+| `OCR_TIMEOUT_SECONDS` / `OCR_CONCURRENCY` | `20` / `1` | 사진 한 장을 읽는 시간(1~24초. 크롬이 30초에 끊는다)과 동시에 읽는 수(1~2) |
 | `BTP_BOT_STEPUP_THRESHOLD` | `100000` | 이 금액(원)을 넘으면 메신저에서 승인할 수 없다 |
 | `TELEGRAM_MODE` / `SLACK_MODE` | `polling` / `socket` | `webhook` 은 `BOT_WEBHOOK_PORT` 와 서명용 비밀이 더 필요하다 |
 | `AUDIT_HMAC_SALT` | (필수) | 감사 로그 지문용 HMAC salt (랜덤 hex) |

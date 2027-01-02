@@ -29,6 +29,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.2,<3"]
+image = ["pillow>=11,<14", "python-multipart>=0.0.18,<1", "rapidocr>=3.10,<4", "onnxruntime>=1.20,<2"]
 keyring = ["keyring>=25,<27"]
 slack = ["websockets>=15,<18"]
 backup = ["shamir-mnemonic>=0.3,<0.4"]
