@@ -2,9 +2,11 @@
 import base64
 import io
 import json
+import os
 import random
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -359,7 +361,8 @@ def test_many_pieces_do_not_hang():
 
 READ = "import sys,json,os,time,subprocess\nw,h=map(int,sys.stdin.buffer.readline().split())\n"
 BODY = "raw=sys.stdin.buffer.read(w*h*3)\n"
-ANSWER = ("json.dump({'engines':{'stub':True},'fragments':[{'text':'010-1234-5678','quad':[[0,0],[9,0],[9,9],[0,9]]}]},sys.stdout)\n")
+REPLY = "def reply(s):\n b=s.encode();sys.stdout.buffer.write(b'\\nBTPOCR1 %d\\n'%len(b)+b);sys.stdout.flush()\n"
+ANSWER = REPLY + "reply(json.dumps({'engines':{'stub':True},'fragments':[{'text':'010-1234-5678','quad':[[0,0],[9,0],[9,9],[0,9]]}]}))\n"
 
 
 def stub(tmp_path, source, timeout=10.0, concurrency=1):
@@ -398,7 +401,7 @@ def test_worker_answer(tmp_path):
     reading = stub(tmp_path, READ + BODY + ANSWER).read((4, 4), bytes(48))
     assert [f.text for f in reading.fragments] == ["010-1234-5678"] and reading.engines == {"stub": True}
     assert "1234" not in repr(reading) and reading.reduced is False
-    assert stub(tmp_path, READ + BODY + "print('{\"engines\":{\"stub\":true},\"fragments\":[],\"reduced\":true}')").read((4, 4), bytes(48)).reduced is True
+    assert stub(tmp_path, READ + BODY + REPLY + "reply('{\"engines\":{\"stub\":true},\"fragments\":[],\"reduced\":true}')").read((4, 4), bytes(48)).reduced is True
 
 
 def test_timeout_kills_the_whole_tree_and_returns_the_slot(tmp_path):
@@ -422,10 +425,13 @@ def test_grandchild_left_behind_by_a_finished_worker(tmp_path):
 
 @pytest.mark.parametrize("source, expected", [
     (READ + BODY + "sys.exit(3)", "OCR_FAILED"), (READ + BODY + "print('not json')", "OCR_FAILED"), (READ + BODY, "OCR_FAILED"),
-    ("import os;os._exit(1)", "OCR_FAILED"), (READ + BODY + "print('{\"engines\":{},\"fragments\":[]}')", "OCR_NOT_INSTALLED"),
-    (READ + BODY + "print('{\"engines\":{\"stub\":true},\"fragments\":[{\"text\":\"a\",\"quad\":[[0,0]]}]}')", "OCR_FAILED"),
-    (READ + BODY + "print('{\"engines\":{\"stub\":true},\"fragments\":[{\"text\":\"a\",\"quad\":[[0,0],[1,0],[1,NaN],[0,1]]}]}')", "OCR_FAILED"),
-    (READ + BODY + "print('[]')", "OCR_FAILED"), (READ + BODY + "sys.stdout.write('x'*(17<<20))", "OCR_FAILED"),
+    ("import os;os._exit(1)", "OCR_FAILED"), (READ + BODY + REPLY + "reply('{\"engines\":{},\"fragments\":[]}')", "OCR_NOT_INSTALLED"),
+    (READ + BODY + REPLY + "reply('{\"engines\":{\"stub\":true},\"fragments\":[{\"text\":\"a\",\"quad\":[[0,0]]}]}')", "OCR_FAILED"),
+    (READ + BODY + REPLY + "reply('{\"engines\":{\"stub\":true},\"fragments\":[{\"text\":\"a\",\"quad\":[[0,0],[1,0],[1,NaN],[0,1]]}]}')", "OCR_FAILED"),
+    (READ + BODY + REPLY + "reply('[]')", "OCR_FAILED"),
+    (READ + BODY + "print('{\"engines\":{\"stub\":true},\"fragments\":[]}')", "OCR_FAILED"),  # 머리 없는 답
+    (READ + BODY + "print('\\nBTPOCR1 99\\n{\"engines\":{\"stub\":true},\"fragments\":[]}')", "OCR_FAILED"),  # 잘린 답
+    (READ + BODY + "print('\\nBTPOCR1 99999999999\\n{}')", "OCR_FAILED"), (READ + BODY + "print('\\nBTPOCR1 -1\\n{}')", "OCR_FAILED"), (READ + BODY + "sys.stdout.write('x'*(17<<20))", "OCR_FAILED"),
 ])
 def test_bad_worker_is_never_taken_as_nothing_found(tmp_path, source, expected):
     ocr = stub(tmp_path, source)
@@ -484,8 +490,6 @@ def test_worker_environment_is_minimal(tmp_path, monkeypatch):
 
 def test_real_worker_program_has_no_network_and_reads_nothing_without_engine():
     """진짜 자식 프로그램. 인식기가 없는 환경에서도 시험할 수 있는 부분이다."""
-    import subprocess
-
     check = ("from blind_token_proxy import ocr_worker as w;import socket,urllib.request\nw._no_network()\n"
              "for f in (lambda:socket.create_connection(('127.0.0.1',9)),lambda:urllib.request.urlopen('http://127.0.0.1:9'),"
              "lambda:socket.socket().connect(('127.0.0.1',9)),lambda:socket.getaddrinfo('a.example',80)):\n"
@@ -493,7 +497,7 @@ def test_real_worker_program_has_no_network_and_reads_nothing_without_engine():
     done = subprocess.run([sys.executable, "-c", check], capture_output=True, text=True, timeout=60, cwd=Path(__file__).parent.parent)
     assert done.stdout.split() == ["True"] * 4, done.stderr
     # 잘린 입력이면 아무 말 없이 실패한다
-    done = subprocess.run([sys.executable, "-m", "blind_token_proxy.ocr_worker", "auto", ""], input=b"100 100\nshort", capture_output=True,
+    done = subprocess.run([sys.executable, "-m", "blind_token_proxy.ocr_worker", "auto", "", str(os.getpid())], input=b"100 100\nshort", capture_output=True,
                           timeout=60, cwd=Path(__file__).parent.parent)
     assert (done.returncode, done.stdout, done.stderr) == (2, b"", b"")
 
@@ -791,12 +795,232 @@ def test_large_picture_is_read_smaller_and_says_so(monkeypatch, capfdbinary):
     for name in ("_no_network", "_no_crash_dump"):
         monkeypatch.setattr(ocr_worker, name, lambda n=name: seen.append(n))
     monkeypatch.setattr(ocr_worker, "_quit_with_parent", lambda _: None)
+    monkeypatch.setattr(ocr_worker, "FRAME", b"")
+    monkeypatch.setattr(ocr_worker.os, "open", lambda *_: os.dup(2))
     monkeypatch.setattr(ocr_worker.os, "dup2", lambda *_: None)
     for size, reduced in (((200, 100), True), ((50, 100), False)):
         source = io.BytesIO(f"{size[0]} {size[1]}\n".encode() + bytes(size[0] * size[1] * 3))
         monkeypatch.setattr(ocr_worker.sys, "stdin", type("In", (), {"buffer": source}))
-        monkeypatch.setattr(ocr_worker.sys, "argv", ["w", "auto", ""])
+        monkeypatch.setattr(ocr_worker.sys, "argv", ["w", "auto", "", "1"])
         assert ocr_worker.main() == 0
-        answer = json.loads(capfdbinary.readouterr().out)
+        answer = json.loads(capfdbinary.readouterr().out.split(b"\n", 1)[1])
         assert answer["reduced"] is reduced and answer["fragments"][0]["quad"][2] == list(size)
     assert seen == ["_no_crash_dump", "_no_network", (100, 50), "_no_crash_dump", "_no_network", (50, 100)]  # 읽기 전에 막는다
+
+
+# ---- v0.4.1: Windows 에서 늘 시간을 넘기던 문제 ----
+
+ROOT = Path(__file__).parent.parent
+TOUCH = """
+import os, sys, time
+from PIL import Image
+from blind_token_proxy import ocr_worker as w
+
+def read(image, korean):
+    # numpy·onnxruntime 의 DLL 이 불려 올 때 하는 일. 누가 stdin 을 읽고 있으면 Windows 는 여기서 멈춘다
+    os.fstat(0); os.dup(0); os.isatty(0)
+    try: os.lseek(0, 0, 1)
+    except OSError: pass
+    print("라이브러리가 마음대로 찍은 글 010-9999-8888", flush=True)
+    os.write(1, b"native noise\\n")
+    return [{"quad": [[0, 0], [9, 0], [9, 9], [0, 9]], "text": "010-1234-5678", "layer": 1}]
+
+w.probe = lambda _: {"rapidocr": False}
+w.read_rapidocr = read
+sys.argv = ["w", "rapidocr", "", sys.argv[1]]
+code = w.main()
+MORE
+w.exit_now(code)
+"""
+
+
+def real_main(tmp_path, more="", **kw):
+    """진짜 main() 을 인식기만 바꿔 돌린다."""
+    path = tmp_path / "touch.py"
+    path.write_text(TOUCH.replace("MORE", more), encoding="utf-8")
+    return SubprocessOcr(10, command=[sys.executable, str(path), str(os.getpid())], **kw)
+
+
+def test_nobody_reads_stdin_while_libraries_load(tmp_path):
+    began = time.monotonic()
+    reading = real_main(tmp_path).read((300, 200), bytes(180_000))
+    assert [f.text for f in reading.fragments] == ["010-1234-5678"] and time.monotonic() - began < 8
+
+
+def test_worker_does_not_need_stdin_to_be_closed(tmp_path):
+    """부모가 stdin 을 열어 둔 채여도 답한다. 보고된 재현 방법 그대로다."""
+    path = tmp_path / "touch.py"
+    path.write_text(TOUCH.replace("MORE", ""), encoding="utf-8")
+    p = subprocess.Popen([sys.executable, str(path), str(os.getpid())], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         cwd=ROOT, env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path), "PYTHONUTF8": "1"})
+    p.stdin.write(b"10 10\n" + bytes(300))
+    p.stdin.flush()
+    try:
+        assert p.wait(10) == 0 and p.stdout.read().startswith(ocr_worker.FRAME)  # 라이브러리가 찍은 글은 없다
+    finally:
+        p.kill()
+        p.communicate()
+
+
+def test_answer_is_used_even_if_the_worker_never_exits(tmp_path):
+    began = time.monotonic()
+    assert len(real_main(tmp_path, "time.sleep(60)").read((10, 10), bytes(300)).fragments) == 1
+    assert time.monotonic() - began < 9
+
+
+@pytest.mark.parametrize("size", [1, 7, 4096, 10 ** 6])
+def test_frame_is_found_in_any_slicing_and_noise(size):
+    body = json.dumps({"a": "가" * 50}).encode()
+    data = b"noise\r\nBTPOCR1" + b"x" * 30 + ocr_worker.FRAME + b"%d\n" % len(body) + body + b"tail"
+    answer = R._Answer()
+    for at in range(0, len(data), size):
+        if answer.feed(data[at:at + size]):
+            break
+    assert answer.body == body
+
+
+def test_stages_are_names_only(tmp_path):
+    seen = []
+    noisy = "print('\\nbtp-ocr-stage 010-1234-5678\\nSECRET', file=sys.stderr, flush=True)"
+    real_main(tmp_path, noisy, trace=seen.append).read((10, 10), bytes(300))
+    assert set(seen) == {"spawn", "stdin_sent", "worker_ready", "probe_done", "ocr_done", "json_sent", "answer_received", "process_ended"} | (
+        {"worker_started"})
+    order = [seen.index(n) for n in ("spawn", "worker_started", "worker_ready", "probe_done", "ocr_done", "json_sent")]
+    assert order == sorted(order) and seen[-1] == "process_ended"
+
+
+@pytest.mark.parametrize("how", ["ready", "reading"])
+def test_worker_dies_with_a_killed_parent(tmp_path, how):
+    """부모가 강제로 끝나 뒷정리를 못 해도 자식은 남지 않는다."""
+    pids = tmp_path / "pids"
+    child = tmp_path / "child.py"
+    child.write_text("import os,sys,time\nfrom blind_token_proxy import ocr_worker as w\n"
+                     f"def read(*_):\n open({str(pids)!r},'w').write(str(os.getpid()));time.sleep(60)\n"
+                     "w.probe=lambda _:{'rapidocr':False}\nw.read_rapidocr=read\nsys.argv=['w','rapidocr','',sys.argv[1]]\nw.main()\n", encoding="utf-8")
+    parent = tmp_path / "parent.py"
+    parent.write_text("import os,sys\nfrom blind_token_proxy.image_redact import SubprocessOcr\n"
+                      + ("from blind_token_proxy import image_redact as r\nr.Job=lambda p:type('J',(),{'close':lambda s:None})()\n" if how == "ready" else "")
+                      + f"SubprocessOcr(50,command=[sys.executable,{str(child)!r},str(os.getpid())]).read((9,9),bytes(243))\n", encoding="utf-8")
+    p = subprocess.Popen([sys.executable, str(parent)], cwd=ROOT, env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)},
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(150):
+        if pids.exists() and pids.read_text():
+            break
+        time.sleep(0.1)
+    worker = int(pids.read_text())
+    assert alive(worker)
+    p.kill()
+    p.wait()
+    assert gone(worker)
+
+
+def test_timeout_default_is_unchanged(settings):
+    assert settings.ocr_timeout_seconds == 20
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 작업 개체")
+def test_job_object_kills_when_closed():
+    from blind_token_proxy.process_tree import Job
+
+    p = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"])
+    job = Job(p)
+    assert job._handle
+    job.close()
+    assert p.wait(5) == 1
+
+
+def test_worker_keeps_the_variables_windows_needs(tmp_path, monkeypatch):
+    names = ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "NUMBER_OF_PROCESSORS", "PATH")
+    for name in names:
+        monkeypatch.setenv(name, os.environ.get(name) or "1")
+    seen = tmp_path / "env"
+    stub(tmp_path, READ + BODY + f"json.dump(dict(os.environ),open({str(seen)!r},'w'))\n" + ANSWER).read((4, 4), bytes(48))
+    assert set(names) <= {k.upper() for k in json.loads(seen.read_text())}
+
+
+# ---- 두 번 읽기는 필요할 때만 ----
+
+
+def line_at(y, h, x=10, w=200):
+    return {"quad": [[x, y], [x + w, y], [x + w, y + h], [x, y + h]], "text": "x", "layer": 1}
+
+
+def test_second_reading_only_when_something_may_be_missed():
+    pytest.importorskip("numpy")
+    from PIL import ImageDraw
+
+    page = Image.new("RGB", (400, 900), "white")
+    draw = ImageDraw.Draw(page)
+    draw.text((14, 100), "read", fill="black")
+    sure = [line_at(95, 30)]
+    assert ocr_worker.doubtful(page, sure, 0.95) is None
+    assert ocr_worker.doubtful(page, [], 0.95) == ocr_worker.doubtful(page, sure, 0.5) == (0, 900)
+    top, bottom = ocr_worker.doubtful(page, [line_at(95, 16)], 0.95)  # 작은 글씨
+    assert top <= 71 and bottom >= 135 and bottom - top == 400
+    for color in ("black", "#c8c8c8", "#e0e0e0"):  # 읽지 못한 흐린 글씨가 남았다
+        other = page.copy()
+        ImageDraw.Draw(other).text((20, 800), "missed", fill=color)
+        top, bottom = ocr_worker.doubtful(other, sure, 0.95)
+        assert top <= 776 and bottom >= 815
+    tall = {"quad": [[280, 200], [300, 200], [300, 500], [280, 500]], "text": "x", "layer": 1}  # 세로로 누운 작은 글씨
+    assert ocr_worker.doubtful(page, [*sure, tall], 0.95)
+
+
+# ---- btp image-selftest ----
+
+
+@pytest.fixture
+def drawn(tmp_path):
+    """자가 진단 사진의 번호 자리를 아는 가짜 인식기."""
+    from blind_token_proxy import image_selftest
+
+    _, (x0, y0, x1, y1) = image_selftest.sample()
+
+    def make(quad=None, text="010-1234-5678", before=""):
+        quad = quad or [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        return stub(tmp_path, READ + BODY + REPLY + before + f"reply(json.dumps({{'engines':{{'stub':True}},'fragments':[{{'text':{text!r},'quad':{quad}}}]}}))\n", 4)
+    return make
+
+
+def test_selftest_success(settings, drawn, capsys):
+    from blind_token_proxy import image_selftest
+
+    assert image_selftest.run(settings, True, drawn(before="time.sleep(.5)\n")) == 0
+    out, err = capsys.readouterr()
+    assert "[성공] 가리기: 상자 1개(phone)" in out and "[성공] 남은 프로세스: 없음" in out and "(지켜본 자식 0개)" not in out
+    assert [line.split()[1] for line in err.splitlines()] == ["spawn", "stdin_sent", "answer_received", "process_ended"]
+    assert "1234" not in out + err
+
+
+@pytest.mark.parametrize("kw, word", [
+    (dict(quad=[[0, 0], [9, 0], [9, 9], [0, 9]]), "덮지 못함"), (dict(text="hello"), "덮지 못함"),
+    (dict(before="time.sleep(30)\n"), "OCR_TIMEOUT (마지막 단계 stdin_sent"), (dict(before="sys.exit(1)\n"), "OCR_FAILED"),
+])
+def test_selftest_failure(settings, drawn, capsys, kw, word):
+    from blind_token_proxy import image_selftest
+
+    assert image_selftest.run(settings, True, drawn(**kw)) == 1
+    out, _ = capsys.readouterr()
+    assert word in out and "1234" not in out
+
+
+def test_selftest_reports_a_process_left_behind(settings, drawn, capsys, monkeypatch):
+    from blind_token_proxy import image_selftest
+
+    left = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"])
+    try:
+        name = image_selftest.processes()[left.pid][1]
+        original = image_selftest.children_seen
+        monkeypatch.setattr(image_selftest, "children_seen", lambda f: (original(f)[0], {left.pid: name}))
+        assert image_selftest.run(settings, False, drawn()) == 1
+        assert f"[실패] 남은 프로세스: {name}({left.pid})" in capsys.readouterr().out
+    finally:
+        left.kill()
+        left.wait()
+
+
+def test_selftest_command(monkeypatch, settings):
+    got = []
+    monkeypatch.setattr(cli.Settings, "from_env", lambda _: settings)
+    monkeypatch.setattr(cli.image_selftest, "run", lambda s, v: got.append((s is settings, v)) or 0)
+    assert cli.main(["image-selftest", "--verbose"]) == cli.main(["image-selftest"]) == 0 and got == [(True, True), (True, False)]

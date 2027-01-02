@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet
 
-from . import __version__, backup, doctor, native_host, report
+from . import __version__, backup, doctor, image_selftest, native_host, report
 from .approval_ui import unknown_warning
 from .approvals import Approvals, Payments, resolve_payment
 from .audit import Audit
@@ -108,6 +108,10 @@ def image_model(args) -> int:
     path = install_model(args.file)
     print(f"한국어 글자 모델을 넣었습니다: {path}\n서버를 껐다 켜면 씁니다.")
     return 0
+
+
+def selftest(args) -> int:
+    return image_selftest.run(Settings.from_env(args.env_file), args.verbose)
 
 
 def pair_extension(args) -> int:
@@ -305,6 +309,8 @@ def main(argv: list[str] | None = None) -> int:
         "extension_id", help="확장 팝업에 보이는 확장 ID")
     add("image-model", image_model, "사진의 한글을 읽는 모델을 받는다(사진은 나가지 않는다)").add_argument(
         "--file", type=Path, help="다른 곳에서 받은 모델 파일")
+    add("image-selftest", selftest, "가짜 번호 사진으로 사진 가리기가 정말 되는지 확인한다", parents=[common]).add_argument(
+        "--verbose", action="store_true", help="단계별 시간을 stderr 에 적는다(사진·글자는 적지 않는다)")
     native = commands.add_parser("native-host", help="크롬 확장의 서버 ON/OFF 스위치").add_subparsers(
         dest="native_command", required=True)
     add("install", native_install, "크롬에 등록한다(관리자 권한 불필요)", native).add_argument(

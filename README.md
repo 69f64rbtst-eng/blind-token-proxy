@@ -25,6 +25,12 @@ btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000,
 | 에이전트를 다른 OS 계정이나 컨테이너에서 돌릴 수 있는 경우 | 에이전트가 같은 계정의 파일·터미널을 마음대로 쓰는 경우(키와 DB 를 직접 읽을 수 있다) |
 | 원리를 읽고 고쳐 쓸 사람 | PCI DSS 인증이나 외부 보안 감사를 받은 제품이 필요한 경우(둘 다 받지 않았다) |
 
+## v0.4.1 에서 고친 것
+
+- **Windows 에서 사진 가리기가 늘 시간을 넘기던 문제**: 글자 인식 프로그램이 부모가 끝났는지 보려고 stdin 을 계속 읽고 있었다. Windows 에서는 그동안 numpy 같은 DLL 이 불려 오며 stdin 을 만지다 멈춘다. 이제 stdin 은 사진을 받는 데만 쓰고, 부모는 프로세스 번호로 지켜본다. 작업 개체(Job Object)도 함께 써서 서버가 강제로 끝나도 남지 않는다.
+- **빨라짐**: 모두 크고 또렷하게 읽혔고 읽지 못한 획도 없으면 두 번 읽지 않는다. 작거나 흐린 글씨가 있으면 그 부분만 키워 다시 읽는다.
+- **`btp image-selftest --verbose`**: 가짜 번호 사진으로 이 PC 에서 정말 되는지, 어느 단계에서 멈추는지 보여 준다.
+
 ## v0.4.0 에서 더한 것
 
 - **사진 가리기**: ChatGPT·Claude 에 사진을 고르거나 붙여넣거나 끌어다 놓으면 확장이 붙잡아 **별도 확장 창**에서 보여 준다. 이 PC 안에서 전화·주민번호·카드·계좌·이메일을 찾아 검은 상자(#111111)를 픽셀에 칠하고, 사람이 확인한 뒤 새로 만든 PNG 만 첨부한다.
@@ -36,6 +42,7 @@ btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000,
 pip install -e ".[dev,keyring,image]"   # rapidocr: 숫자·영어
 btp image-model                         # 한글까지 읽는 모델(약 13MB)을 한 번 받는다. 사진은 나가지 않는다
 btp doctor                              # '사진 가리기' 줄에서 무엇을 읽을 수 있는지 확인
+btp image-selftest --verbose            # 가짜 번호로 실제 동작과 걸린 시간 확인
 ```
 
 한글 모델 대신 [Tesseract](https://github.com/tesseract-ocr/tesseract) 에 한국어(`kor`) 자료를 깔아도 된다. 둘 다 있으면 둘 다 돌려 찾은 곳을 합친다. 한글을 못 읽어도 숫자로 된 번호는 찾지만, `계좌` 같은 말이 가까이 있는지는 알 수 없다. 한글 모델은 받는 것이 좋다: 잡음이 많은 시험 사진의 전화번호 18개를 한글 모델은 모두, 기본 모델은 16개 덮었다(가짜 번호로 만든 사진). 큰 사진(600만 화소 초과)은 줄여서 읽고 화면에 알린다.
@@ -126,9 +133,9 @@ btp report --from 2026-12-01 --to 2026-12-31 --format md --out report.md   # jso
 ## Docker (리눅스)
 
 ```bash
-docker build -t blind-token-proxy:0.4.0 .
+docker build -t blind-token-proxy:0.4.1 .
 docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.4.0
+  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.4.1
 ```
 
 컨테이너 안에서도 `127.0.0.1` 에만 열리므로 `-p` 로는 닿지 않는다. 키는 `KEY_PROVIDER=vault_http` 로 받는다. 환경변수는 `docker inspect` 에 보이므로, 비밀값은 파일로 붙이고 `ADMIN_TOKEN_FILE`·`AGENT_TOKEN_FILE`·`APPROVER_TOKEN_FILE`·`AUDIT_HMAC_SALT_FILE`·`VAULT_TOKEN_FILE` 을 쓰는 편이 낫다.
@@ -342,7 +349,9 @@ blind-token-proxy/
 │   ├── extension_api.py # 크롬 확장용 /ext 경로
 │   ├── image_redact.py  # 사진 검사·가리기·메타데이터 제거
 │   ├── ocr_worker.py    # 글자 인식 자식 프로그램
+│   ├── process_tree.py  # 자식 프로그램 끝내기·부모 감시
 │   ├── image_model.py   # btp image-model
+│   ├── image_selftest.py # btp image-selftest
 │   ├── native_host.py   # 확장의 서버 스위치(Native Messaging)
 │   ├── lifecycle.py     # 정상 종료·유휴 자동 종료
 │   ├── detector.py      # 글에서 개인정보 모양 찾기

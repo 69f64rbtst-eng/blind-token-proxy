@@ -115,7 +115,7 @@ def _images(s: Settings) -> Iterator[Check]:
     elif not any(engines.values()):
         yield "WARN", "사진 가리기", f"{'·'.join(engines)}: 숫자·영어만 읽습니다. 한글까지 읽으려면 btp image-model"
     else:
-        yield "OK", "사진 가리기", "·".join(f"{k}({'한글' if v else '숫자·영어'})" for k, v in sorted(engines.items()))
+        yield "OK", "사진 가리기", "·".join(f"{k}({'한글' if v else '숫자·영어'})" for k, v in sorted(engines.items())) + ". 실제로 읽는지는 btp image-selftest"
 
 
 def _shutdown_token() -> Iterator[Check]:

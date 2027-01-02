@@ -14,19 +14,20 @@ import json
 import math
 import os
 import re
-import signal
 import subprocess
 import sys
 import threading
 import time
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
 from . import detector
 from .fpt import luhn_valid
+from .ocr_worker import FRAME, STAGE
+from .process_tree import Job, kill_tree
 
 COVER = (0x11, 0x11, 0x11)
 LOCKED = frozenset({"rrn", "card"})  # 화면에서 지우려면 한 번 더 확인한다
@@ -331,38 +332,25 @@ class ImageRedactor:
 
 # ---- 4. 글자 인식 자식 프로그램 ----
 
-_KEEP_ENV = ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "PATHEXT", "ProgramFiles", "LOCALAPPDATA", "TESSDATA_PREFIX",
-             "NUMBER_OF_PROCESSORS", "LD_LIBRARY_PATH")
-
-
-def kill_tree(process: subprocess.Popen) -> None:
-    """자식이 띄운 것까지 모두 끝낸다."""
-    if sys.platform == "win32":
-        taskkill = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "taskkill.exe"
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run([str(taskkill), "/F", "/T", "/PID", str(process.pid)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)  # start_new_session 으로 띄워 묶음 번호가 pid 와 같다
-    with contextlib.suppress(OSError):
-        process.kill()
+_KEEP_ENV = ("PATH", "SYSTEMROOT", "SystemRoot", "WINDIR", "PATHEXT", "ProgramFiles", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+             "TEMP", "TMP", "TESSDATA_PREFIX", "NUMBER_OF_PROCESSORS", "LD_LIBRARY_PATH")
 
 
 class SubprocessOcr:
     """사진 한 장마다 자식 프로그램을 새로 띄운다. 동시에 띄우는 수를 제한하고, 시간이 넘으면 통째로 끝낸다."""
 
     def __init__(self, timeout: float, concurrency: int = 1, engine: str = "auto", korean_model: Path | None = None,
-                 command: Sequence[str] | None = None):
+                 command: Sequence[str] | None = None, trace: Callable[[str], None] | None = None):
         self._timeout, self._engine, self._korean = timeout, engine, korean_model
         self._slots = threading.BoundedSemaphore(concurrency)
         self._command = command
+        self.trace = trace
 
     def _arguments(self, engine: str) -> list[str]:
         if self._command:
             return list(self._command)
         korean = str(self._korean) if self._korean and self._korean.is_file() else ""
-        return [sys.executable, "-m", "blind_token_proxy.ocr_worker", engine, korean]
+        return [sys.executable, "-m", "blind_token_proxy.ocr_worker", engine, korean, str(os.getpid())]
 
     def probe(self) -> dict[str, bool]:
         return self._run("probe", []).engines
@@ -383,7 +371,8 @@ class SubprocessOcr:
             "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1",
             "OMP_THREAD_LIMIT": "1",  # tesseract 는 CPU 가 바쁠 때 스레드끼리 헛돌며 수십 배 느려진다
             "PYTHONPATH": os.pathsep.join(p for p in sys.path if p),
-        }
+        } | ({"BTP_OCR_TRACE": "1"} if self.trace else {})
+        stage = self.trace or (lambda _: None)
         options: dict[str, Any] = {"start_new_session": True}
         if sys.platform == "win32":
             options = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -393,40 +382,57 @@ class SubprocessOcr:
                                        stderr=subprocess.PIPE, env=env, **options)
         except OSError:
             raise ImageError(503, "OCR_FAILED") from None
-        answer = bytearray()
+        job = Job(process)
+        stage("spawn")
+        answer = _Answer()
+        ended = threading.Event()  # 답이 다 왔거나, 더 올 것이 없다
 
-        def write() -> None:  # 끝나도 닫지 않는다. 닫히면 자식은 부모가 사라진 줄 안다
+        def write() -> None:
             with contextlib.suppress(OSError, ValueError):
                 for part in parts:
                     process.stdin.write(part)
-                process.stdin.flush()
+                process.stdin.close()
+                stage("stdin_sent")
 
         def collect() -> None:
             with contextlib.suppress(OSError, ValueError):
-                while chunk := process.stdout.read1(65536):
-                    if len(answer) <= MAX_ANSWER:
-                        answer.extend(chunk)
+                while (chunk := process.stdout.read1(65536)) and not answer.feed(chunk):
+                    pass
+            ended.set()
+            with contextlib.suppress(OSError, ValueError):
+                while process.stdout.read1(65536):
+                    pass
 
         def discard() -> None:  # 글자가 섞일 수 있어 기록하지 않고 버린다. 읽지 않으면 파이프가 차서 멈춘다
+            tail = b""
             with contextlib.suppress(OSError, ValueError):
-                while process.stderr.read1(65536):
-                    pass
+                while chunk := process.stderr.read1(65536):
+                    if self.trace:  # 정해 둔 이름과 똑같은 줄만 알아본다
+                        *whole, tail = (tail[-200:] + chunk).split(b"\n")
+                        for name in whole:
+                            if name in _STAGES:
+                                stage(_STAGES[name])
 
         # 셋을 따로 돌려야 한쪽 파이프가 가득 차도 서로 기다리다 멈추지 않는다.
         threads = [threading.Thread(target=t, name="btp-ocr", daemon=True) for t in (write, collect, discard)]
         try:
             for t in threads:
                 t.start()
-            try:
-                process.wait(max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                raise ImageError(503, "OCR_TIMEOUT") from None
-            threads[1].join(max(0.1, min(2.0, deadline - time.monotonic())))
-            if process.returncode or threads[1].is_alive() or len(answer) > MAX_ANSWER:
+            while not ended.wait(0.1):
+                if time.monotonic() >= deadline:
+                    raise ImageError(503, "OCR_TIMEOUT")
+                if process.poll() is not None:  # 자식은 끝났는데 손자가 파이프를 쥐고 있으면 끝 표시가 오지 않는다
+                    ended.wait(1)
+                    break
+            if answer.body is None:
                 raise ImageError(503, "OCR_FAILED")
-            return _parse(bytes(answer))
+            stage("answer_received")
+            with contextlib.suppress(subprocess.TimeoutExpired):  # 답은 이미 받았다. 스스로 끝나지 않으면 끝낸다
+                process.wait(1)
+            return _parse(answer.body)
         finally:
             kill_tree(process)
+            job.close()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(5)
             for t in threads:
@@ -435,6 +441,38 @@ class SubprocessOcr:
                 if not t.is_alive():  # 아직 읽고 있는 파이프를 닫으면 여기서 멈춘다
                     with contextlib.suppress(OSError, ValueError):
                         pipe.close()
+            stage("process_ended")
+
+
+_STAGES = {f"{STAGE} {n}".encode(): n for n in (
+    "worker_started", "worker_ready", "probe_done", "engine_loaded", "first_read", "ocr_done", "json_sent")}
+
+
+class _Answer:
+    """머리(FRAME)와 길이를 보고 답 하나를 떼어 낸다. 앞뒤에 다른 출력이 끼어도 답은 깨지지 않는다."""
+
+    def __init__(self) -> None:
+        self._data, self._looked = bytearray(), 0
+        self.body: bytes | None = None
+
+    def feed(self, chunk: bytes) -> bool:
+        """더 읽을 것이 없으면 True. 그때 body 가 None 이면 답이 잘못된 것이다."""
+        self._data += chunk
+        at = self._data.find(FRAME, self._looked)
+        if at < 0:
+            self._looked = max(0, len(self._data) - len(FRAME))
+            return len(self._data) > MAX_ANSWER
+        start = at + len(FRAME)
+        end = self._data.find(b"\n", start, start + 12)
+        if end < 0:
+            return len(self._data) >= start + 12
+        size = bytes(self._data[start:end])
+        if not size.isdigit() or int(size) > MAX_ANSWER:
+            return True
+        if len(self._data) < end + 1 + int(size):
+            return False
+        self.body = bytes(self._data[end + 1:end + 1 + int(size)])
+        return True
 
 
 def _parse(answer: bytes) -> Reading:
