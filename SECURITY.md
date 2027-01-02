@@ -13,9 +13,17 @@
 
 | 버전 | 보안 수정 |
 |---|---|
+| 0.4.x | 예 |
 | 0.3.x | 예 |
 | 0.2.x | 예 |
 | 0.1 / v2 이하 | 아니오 (새 판으로 올려 주세요) |
+
+## 글자 인식 모델의 공급망
+
+- 한글 모델(PaddleOCR PP-OCRv5, Apache License 2.0)은 코드에 적힌 SHA-256 과 맞을 때만 쓴다. 어디서 받았는지는 믿지 않는다.
+- `modelscope.cn` 은 기본으로 쓰지 않는다. 네트워크를 쓰지 않으려면 `btp image-model --from <파일>` 로 넣는다.
+- `btp doctor` 는 SHA-256 을 다시 계산한다. 서버는 켤 때 한 번 확인하므로, 켜 둔 동안 바뀐 것은 다시 켤 때 안다.
+- 출처와 라이선스: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## 대응 범위
 

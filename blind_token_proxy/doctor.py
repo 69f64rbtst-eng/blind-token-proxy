@@ -75,6 +75,7 @@ def run(env_file: str | Path = ".env") -> Iterator[Check]:
 
     yield from _extensions(settings)
     yield from _shutdown_token()
+    yield from _model()
     if settings.allowed_ext_id:
         yield from _images(settings)
     yield from _database(settings, material)
@@ -91,6 +92,22 @@ def _extensions(s: Settings) -> Iterator[Check]:
             text = f"{mode}, 승인할 수 있는 사람 {len(users)}명, {s.btp_bot_stepup_threshold:,}원 넘으면 승인 화면으로"
             yield ("WARN" if mode == "webhook" else "OK"), name, text + (
                 ". 반드시 HTTPS 리버스 프록시 뒤에 두세요" if mode == "webhook" else "")
+
+
+def _model() -> Iterator[Check]:
+    """넣어 둔 한글 모델의 SHA-256 을 다시 계산한다. 넣지 않았으면 '사진 가리기' 줄이 알린다."""
+    from .image_model import check_model
+
+    try:
+        good = check_model()
+    except (ConfigError, OSError, RuntimeError):
+        yield "WARN", "한글 모델", "저장 위치를 찾지 못해 확인하지 못했습니다"
+        return
+    if good:
+        yield "OK", "한글 모델", "SHA-256 을 다시 계산해 확인했습니다"
+    elif good is False:
+        yield ("FAIL", "한글 모델", "[위험] SHA-256 이 정해 둔 것과 다르거나 읽지 못합니다. 이 모델은 쓰지 않습니다."
+               " btp image-model --from <파일> 로 다시 넣으세요. 필요한 파일은 btp image-model --print-info")
 
 
 def _images(s: Settings) -> Iterator[Check]:
@@ -113,7 +130,7 @@ def _images(s: Settings) -> Iterator[Check]:
     if not engines:
         yield "WARN", "사진 가리기", f"글자 인식기가 없습니다. 사진은 직접 가려야 합니다. 쓰려면 {missing}"
     elif not any(engines.values()):
-        yield "WARN", "사진 가리기", f"{'·'.join(engines)}: 숫자·영어만 읽습니다. 한글까지 읽으려면 btp image-model"
+        yield "WARN", "사진 가리기", f"{'·'.join(engines)}: 숫자·영어만 읽습니다. 한글까지 읽으려면 btp image-model (네트워크 없이 넣으려면 --from <파일>)"
     else:
         yield "OK", "사진 가리기", "·".join(f"{k}({'한글' if v else '숫자·영어'})" for k, v in sorted(engines.items())) + ". 실제로 읽는지는 btp image-selftest"
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 
 from . import __version__, backup, doctor, image_selftest, native_host, report
+from . import image_model as models
 from .approval_ui import unknown_warning
 from .approvals import Approvals, Payments, resolve_payment
 from .audit import Audit
@@ -19,7 +20,6 @@ from .config import Settings, load_env
 from .control import KillSwitch
 from .crypto import Keyring
 from .db import Database
-from .image_model import install_model
 from .keys import ConfigError, KeyMaterial, KeyMissing, KeyProvider, get_provider
 from .redactor import FailClosedError
 from .vault import Vault, rotate_key
@@ -105,7 +105,13 @@ def init(args) -> int:
 
 
 def image_model(args) -> int:
-    path = install_model(args.file)
+    if args.print_info:
+        print(models.info())
+        return 0
+    if args.source:
+        path = models.import_model(args.source)
+    else:
+        path = models.download_model(load_env(args.env_file).get(models.URL_VARIABLE), args.allow_legacy_cdn)
     print(f"한국어 글자 모델을 넣었습니다: {path}\n서버를 껐다 켜면 씁니다.")
     return 0
 
@@ -307,8 +313,13 @@ def main(argv: list[str] | None = None) -> int:
     add("gen-env", gen_env, ".env 에 넣을 비밀값을 만든다").add_argument("--mode", choices=("dev", "prod"), default="prod")
     add("pair-extension", pair_extension, "크롬 확장과 짝짓는 값을 만든다").add_argument(
         "extension_id", help="확장 팝업에 보이는 확장 ID")
-    add("image-model", image_model, "사진의 한글을 읽는 모델을 받는다(사진은 나가지 않는다)").add_argument(
-        "--file", type=Path, help="다른 곳에서 받은 모델 파일")
+    way = add("image-model", image_model, "사진의 한글을 읽는 모델을 넣는다(사진은 나가지 않는다)",
+              parents=[common]).add_mutually_exclusive_group()
+    way.add_argument("--from", "--file", dest="source", type=Path, metavar="파일",
+                     help="이 PC 에 있는 모델 파일을 넣는다(네트워크를 쓰지 않는다)")
+    way.add_argument("--allow-legacy-cdn", action="store_true",
+                     help=f"기본 주소에서 받지 못하면 {models.LEGACY_HOST} 에서 받는 것을 허용한다")
+    way.add_argument("--print-info", action="store_true", help="파일 이름·SHA-256·저장 위치·라이선스를 보여 준다")
     add("image-selftest", selftest, "가짜 번호 사진으로 사진 가리기가 정말 되는지 확인한다", parents=[common]).add_argument(
         "--verbose", action="store_true", help="단계별 시간을 stderr 에 적는다(사진·글자는 적지 않는다)")
     native = commands.add_parser("native-host", help="크롬 확장의 서버 ON/OFF 스위치").add_subparsers(

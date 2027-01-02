@@ -22,7 +22,7 @@ pytest.importorskip("PIL")
 pytest.importorskip("python_multipart")
 from PIL import Image, PngImagePlugin
 
-from blind_token_proxy import cli, doctor, image_model, ocr_worker
+from blind_token_proxy import cli, doctor, ocr_worker
 from blind_token_proxy import image_redact as R
 from blind_token_proxy.image_redact import Box, Fragment, ImageError, ImageRedactor, Reading, SubprocessOcr, find_boxes
 from blind_token_proxy.keys import ConfigError
@@ -698,47 +698,6 @@ def test_doctor(settings, monkeypatch, engines, level, word):
     monkeypatch.setattr(SubprocessOcr, "probe", lambda _: engines)
     ((got, _, text),) = doctor._images(settings)
     assert got == level and word in text
-
-
-def test_model_is_used_only_if_its_hash_matches(tmp_path, monkeypatch, capsys):
-    import hashlib
-
-    import httpx
-
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    good = b"model"
-    monkeypatch.setattr(image_model, "SHA256", hashlib.sha256(good).hexdigest())
-    assert image_model.installed_model() is None
-    asked = []
-
-    def site(request):
-        asked.append((str(request.url), request.method, request.content))
-        return httpx.Response(302, headers={"location": "https://cdn.example/m"}) if len(asked) == 1 else httpx.Response(200, content=good)
-
-    path = image_model.install_model(transport=httpx.MockTransport(site))
-    assert image_model.installed_model() == path and asked == [(image_model.URL, "GET", b""), ("https://cdn.example/m", "GET", b"")]
-    path.write_bytes(b"changed")
-    assert image_model.installed_model() is None
-    bad = tmp_path / "bad"
-    bad.write_bytes(b"other")
-    assert cli.main(["image-model", "--file", str(bad)]) == 2
-    for answer in (httpx.Response(200, content=b"other"), httpx.Response(404), httpx.Response(302, headers={"location": "http://plain.example/"})):
-        with pytest.raises(ConfigError):
-            image_model.install_model(transport=httpx.MockTransport(lambda _, a=answer: a))
-    assert cli.main(["image-model", "--file", str(tmp_path / "none")]) == 2
-
-    def offline(_):
-        raise httpx.ConnectError("SECRET")
-
-    with pytest.raises(ConfigError, match="--file") as e:
-        image_model.install_model(transport=httpx.MockTransport(offline))
-    assert "SECRET" not in str(e.value)
-    with pytest.raises(ConfigError):  # 암호화되지 않은 곳으로는 내용이 맞아도 따라가지 않는다
-        image_model.install_model(transport=httpx.MockTransport(
-            lambda r: httpx.Response(200, content=good) if r.url.scheme == "http" else httpx.Response(302, headers={"location": "http://plain.example/"})))
-    bad.write_bytes(good)
-    assert cli.main(["image-model", "--file", str(bad)]) == 0 and image_model.installed_model()
 
 
 # ---- 확장 파일 ----

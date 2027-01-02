@@ -25,6 +25,21 @@ btp serve                                  # 켜기 / run: proxy 127.0.0.1:8000,
 | 에이전트를 다른 OS 계정이나 컨테이너에서 돌릴 수 있는 경우 | 에이전트가 같은 계정의 파일·터미널을 마음대로 쓰는 경우(키와 DB 를 직접 읽을 수 있다) |
 | 원리를 읽고 고쳐 쓸 사람 | PCI DSS 인증이나 외부 보안 감사를 받은 제품이 필요한 경우(둘 다 받지 않았다) |
 
+## v0.4.2 에서 바뀐 것
+
+- **한글 모델을 받는 곳**: 기본은 이 저장소의 GitHub Release 다. `modelscope.cn` 은 `--allow-legacy-cdn` 을 붙였을 때만, 기본 주소에서 받지 못한 경우에 쓴다.
+- **네트워크 없이 넣기**: `btp image-model --from <파일>`. 일반 파일만 받고(링크·네트워크 경로 거부), 크기와 SHA-256 이 맞을 때만 바꿔 끼운다. 틀리면 전에 있던 모델은 그대로다.
+- **주소 검사**: https 만, 리다이렉트는 5번까지, 거칠 때마다 이름이 가리키는 모든 IP 가 공개 주소인지 확인하고 그 IP 로 접속한다. 환경변수의 프록시는 쓰지 않는다. 회사 프록시를 거쳐야 하는 PC 에서는 `--from` 을 쓴다.
+- **`btp doctor`** 가 모델의 SHA-256 을 다시 계산한다.
+
+```bash
+btp image-model --print-info        # 파일 이름·SHA-256·저장 위치·라이선스
+btp image-model                     # GitHub Release 에서 받는다. BTP_IMAGE_MODEL_URL 로 다른 https 주소를 쓸 수 있다
+btp image-model --from "파일 경로"   # 다른 곳에서 받은 파일을 넣는다(네트워크 0회)
+```
+
+모델은 PaddleOCR PP-OCRv5 한국어 인식 모델을 RapidOCR 이 ONNX 로 바꾼 것이고 Apache License 2.0 이다. 저장소와 패키지에는 들어 있지 않다. 출처와 릴리스에 올릴 때 확인할 것은 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에 있다.
+
 ## v0.4.1 에서 고친 것
 
 - **Windows 에서 사진 가리기가 늘 시간을 넘기던 문제**: 글자 인식 프로그램이 부모가 끝났는지 보려고 stdin 을 계속 읽고 있었다. Windows 에서는 그동안 numpy 같은 DLL 이 불려 오며 stdin 을 만지다 멈춘다. 이제 stdin 은 사진을 받는 데만 쓰고, 부모는 프로세스 번호로 지켜본다. 작업 개체(Job Object)도 함께 써서 서버가 강제로 끝나도 남지 않는다.
@@ -133,9 +148,9 @@ btp report --from 2026-12-01 --to 2026-12-31 --format md --out report.md   # jso
 ## Docker (리눅스)
 
 ```bash
-docker build -t blind-token-proxy:0.4.1 .
+docker build -t blind-token-proxy:0.4.2 .
 docker run --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
-  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.4.1
+  --network host --env-file ./btp-prod.env -v btp-data:/data blind-token-proxy:0.4.2
 ```
 
 컨테이너 안에서도 `127.0.0.1` 에만 열리므로 `-p` 로는 닿지 않는다. 키는 `KEY_PROVIDER=vault_http` 로 받는다. 환경변수는 `docker inspect` 에 보이므로, 비밀값은 파일로 붙이고 `ADMIN_TOKEN_FILE`·`AGENT_TOKEN_FILE`·`APPROVER_TOKEN_FILE`·`AUDIT_HMAC_SALT_FILE`·`VAULT_TOKEN_FILE` 을 쓰는 편이 낫다.
